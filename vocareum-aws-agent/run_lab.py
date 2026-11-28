@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Convenient entry point for running Vocareum AWS labs.
+
+Usage example::
+
+    ./run_lab.py --labs "189-[JAWS]" [options]
+
+Options (mirroring ``main.py``):
+
+* ``--labs``      – comma‑separated list of lab identifiers (required).
+* ``--dry-run``   – plan the tasks and exit without executing.
+* ``--skip-submit`` – execute the lab but do **not** submit for grading.
+* ``--confirm-submit`` – ask for confirmation before submitting.
+* ``--headless``  – run the browser in headless mode.
+* ``--no-narrate`` – disable spoken narration.
+
+The script simply forwards the arguments to ``main.main()`` while exposing a
+single‑file executable that can be placed in ``PATH`` for quick use.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+# Ensure the project root is on ``sys.path`` so imports work when invoked directly.
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# ``main.py`` defines a ``main()`` function that reads ``sys.argv`` directly.
+# We import it lazily after adjusting ``sys.path``.
+from main import main as _main  # noqa: E402
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run one or many Vocareum AWS labs")
+    parser.add_argument("--labs", required=True, help="Lab name(s) or comma‑separated list")
+    parser.add_argument("--dry-run", action="store_true", help="Only plan, do not execute")
+    parser.add_argument("--skip-submit", action="store_true", help="Do not submit the lab after execution")
+    parser.add_argument(
+        "--confirm-submit",
+        action="store_true",
+        help="Prompt for confirmation before submitting",
+    )
+    parser.add_argument("--headless", action="store_true", help="Run browser headless")
+    narrate_group = parser.add_mutually_exclusive_group()
+    narrate_group.add_argument("--narrate", dest="narrate", action="store_true", default=True, help="Enable narration (default)")
+    narrate_group.add_argument("--no-narrate", dest="narrate", action="store_false", help="Disable narration")
+    return parser.parse_args()
+
+def main() -> int:
+    args = _parse_args()
+    # Propagate flags via environment variables expected by ``config.AgentConfig``.
+    os.environ["HEADLESS"] = str(args.headless)
+    os.environ["VOICE_ENABLED"] = str(args.narrate).lower()
+    # ``main.py`` reads ``sys.argv``; we rebuild it to include the original args.
+    sys.argv = [sys.argv[0]]
+    sys.argv.append("--labs")
+    sys.argv.append(args.labs)
+    if args.dry_run:
+        sys.argv.append("--dry-run")
+    if args.skip_submit:
+        sys.argv.append("--skip-submit")
+    if args.confirm_submit:
+        sys.argv.append("--confirm-submit")
+    if args.headless:
+        sys.argv.append("--headless")
+    if not args.narrate:
+        sys.argv.append("--no-narrate")
+    # Delegate to the original entry point.
+    return _main()
+
+if __name__ == "__main__":
+    sys.exit(main())

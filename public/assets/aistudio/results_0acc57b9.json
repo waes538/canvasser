@@ -1,0 +1,34 @@
+[
+  {
+    "timestamp_utc": "2026-11-28T01:23:36.791638+00:00",
+    "lab_name": null,
+    "lab_url": null,
+    "dry_run": true,
+    "status": "failed",
+    "error": "Could not find Canvas 'Load ... in a new window' button or embedded Vocareum iframe."
+  },
+  {
+    "timestamp_utc": "2026-11-28T01:27:26.245137+00:00",
+    "lab_name": null,
+    "lab_url": null,
+    "dry_run": true,
+    "status": "failed",
+    "error": "Could not find Canvas 'Load ... in a new window' button or embedded Vocareum iframe."
+  },
+  {
+    "timestamp_utc": "2026-11-28T01:39:34.087900+00:00",
+    "lab_name": null,
+    "lab_url": null,
+    "dry_run": true,
+    "status": "failed",
+    "error": "Could not locate 'Start Lab' button in Vocareum frames."
+  },
+  {
+    "timestamp_utc": "2026-11-28T01:42:10.255246+00:00",
+    "lab_name": null,
+    "lab_url": null,
+    "dry_run": true,
+    "status": "failed",
+    "error": "Could not locate 'Start Lab' button in Vocareum frames."
+  }
+]

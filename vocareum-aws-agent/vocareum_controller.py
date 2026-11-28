@@ -1,0 +1,631 @@
+from __future__ import annotations
+
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+try:
+    from playwright.sync_api import BrowserContext, Frame, Locator, Page, TimeoutError as PlaywrightTimeoutError
+except ImportError:  # pragma: no cover
+    # Define minimal placeholder classes for type checking when Playwright is not installed.
+    BrowserContext = Frame = Locator = Page = object
+    class PlaywrightTimeoutError(Exception):
+        pass
+
+from config import AgentConfig
+from narrator import Narrator
+
+try:
+    from markdownify import markdownify as _html_to_md
+except ImportError:
+    _html_to_md = None
+
+logger = logging.getLogger("vocareum_agent.vocareum")
+
+
+@dataclass
+class AWSCredentials:
+    """Temporary IAM session credentials extracted from Vocareum Details."""
+
+    access_key_id: str
+    secret_access_key: str
+    session_token: str = ""
+    region: str = "us-east-1"
+
+    def to_env(self) -> dict[str, str]:
+        """Returns AWS credential environment variables for CLI/boto3 subprocesses."""
+        env = {
+            "AWS_ACCESS_KEY_ID": self.access_key_id,
+            "AWS_SECRET_ACCESS_KEY": self.secret_access_key,
+            "AWS_DEFAULT_REGION": self.region,
+            "AWS_REGION": self.region,
+        }
+        if self.session_token:
+            env["AWS_SESSION_TOKEN"] = self.session_token
+        return env
+
+    def to_env_dict(self) -> dict[str, str]:
+        """Alias for to_env() expected by LabSolver.execute_plan()."""
+        return self.to_env()
+
+
+def html_to_clean_markdown(html: str) -> str:
+    """Converts Vocareum HTML lab instructions into clean Markdown text, stripping scripts/styles."""
+    if not html:
+        return ""
+    cleaned_html = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", html, flags=re.DOTALL | re.IGNORECASE)
+    if _html_to_md is not None:
+        return _html_to_md(cleaned_html, heading_style="ATX").strip()
+    text = re.sub(r"<[^>]+>", " ", cleaned_html)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_aws_credentials(text: str, default_region: str = "us-east-1") -> AWSCredentials:
+    """Parses AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and optional AWS_SESSION_TOKEN from text."""
+    ak_match = re.search(r"(?:AWS_ACCESS_KEY_ID|aws_access_key_id)\s*=\s*[\"']?([A-Z0-9]{16,})[\"']?", text)
+    sk_match = re.search(r"(?:AWS_SECRET_ACCESS_KEY|aws_secret_access_key)\s*=\s*[\"']?([A-Za-z0-9/+=]{30,})[\"']?", text)
+    st_match = re.search(r"(?:AWS_SESSION_TOKEN|aws_session_token)\s*=\s*[\"']?([A-Za-z0-9/+=._-]+)[\"']?", text)
+    reg_match = re.search(
+        r"(?:AWS_DEFAULT_REGION|AWS_REGION|LabRegion|region)\s*(?:[:=]\s*|\s+)[\"']?([a-z]{2}-[a-z]+-\d)[\"']?",
+        text,
+        re.IGNORECASE,
+    )
+
+    if not ak_match or not sk_match:
+        raise ValueError("Could not parse AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from Vocareum text.")
+
+    return AWSCredentials(
+        access_key_id=ak_match.group(1).strip(),
+        secret_access_key=sk_match.group(1).strip(),
+        session_token=st_match.group(1).strip() if st_match else "",
+        region=reg_match.group(1).strip() if reg_match else default_region,
+    )
+
+
+def parse_grade_output(text: str) -> Optional[dict]:
+    """Parses score fractions like '1/1' or '100/100' and returns float scores with pass status."""
+    match = re.search(r"\b(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\b", text or "")
+    if not match:
+        return None
+    score = float(match.group(1))
+    max_score = float(match.group(2))
+    if max_score <= 0:
+        return None
+    passed = score >= max_score
+    return {
+        "score": score,
+        "max_score": max_score,
+        "passed": passed,
+        "raw": match.group(0),
+    }
+
+
+class VocareumController:
+    """Automates Vocareum lab lifecycle: start sandbox, extract guide/creds, open AWS Console, and submit."""
+
+    html_to_markdown = staticmethod(html_to_clean_markdown)
+    parse_credentials_text = staticmethod(parse_aws_credentials)
+    parse_grade_text = staticmethod(parse_grade_output)
+
+    def __init__(
+        self,
+        page: Page,
+        context: Optional[BrowserContext],
+        config: AgentConfig,
+        narrator: Optional[Narrator] = None,
+    ) -> None:
+        self.page = page
+        self.context = context
+        self.config = config
+        self.narrator = narrator or Narrator(enabled=False)
+
+    def _all_pages(self) -> list[Page]:
+        """Returns all open browser pages, prioritizing Vocareum tabs first."""
+        pages: list[Page] = []
+        if self.context is not None:
+            for pg in reversed(self.context.pages):
+                try:
+                    if not pg.is_closed():
+                        pages.append(pg)
+                except Exception:
+                    continue
+        if not self.page.is_closed() and self.page not in pages:
+            pages.append(self.page)
+
+        voc_pages = [pg for pg in pages if "vocareum.com" in (pg.url or "").lower()]
+        other_pages = [pg for pg in pages if pg not in voc_pages]
+        return voc_pages + other_pages
+
+    def _candidate_frames(self) -> list[Frame]:
+        """Returns non-detached frames across all open tabs, prioritizing Vocareum frames."""
+        voc_frames: list[Frame] = []
+        other_frames: list[Frame] = []
+        for pg in self._all_pages():
+            for frame in pg.frames:
+                try:
+                    if frame.is_detached():
+                        continue
+                    url = (frame.url or "").lower()
+                    if "vocareum" in url:
+                        voc_frames.append(frame)
+                    else:
+                        other_frames.append(frame)
+                except Exception:
+                    continue
+        return voc_frames + other_frames
+
+    def inspect_dom(self) -> None:
+        """Logs all open tabs, frames, and visible interactive controls for diagnostics."""
+        frames = self._candidate_frames()
+        logger.info("Inspecting %d frames across %d open tab(s)", len(frames), len(self._all_pages()))
+        for idx, frame in enumerate(frames):
+            try:
+                controls = frame.locator(
+                    "button, a, [role='button'], div.btn, input[type='button'], input[type='submit']"
+                ).all_inner_texts()
+                cleaned = [c.strip().replace("\n", " ") for c in controls if c.strip()]
+                logger.info("Frame [%d] name=%s url=%s | controls=%s", idx, frame.name, frame.url, cleaned[:35])
+            except Exception as exc:
+                logger.info("Frame [%d] name=%s url=%s | error=%s", idx, frame.name, frame.url, exc)
+
+    def is_lab_already_submitted(self) -> Optional[dict]:
+        """Checks if Vocareum already displays a passing grade (e.g. 1/1 or 100/100) for this assignment."""
+        for frame in self._candidate_frames():
+            try:
+                body_text = frame.locator("body").inner_text(timeout=2500)
+                for line in body_text.splitlines():
+                    if any(k in line.lower() for k in ("grade", "score", "submitted", "total")):
+                        parsed = parse_grade_output(line)
+                        if parsed and parsed["passed"]:
+                            return parsed
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _is_control_enabled(locator: Locator) -> bool:
+        """Checks both Playwright's enabled state and common CSS/ARIA disabled indicators."""
+        try:
+            if not locator.is_enabled():
+                return False
+            cls = (locator.get_attribute("class") or "").lower()
+            aria_disabled = (locator.get_attribute("aria-disabled") or "").lower()
+            if "disabled" in cls or aria_disabled == "true":
+                return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _click_resilient(locator: Locator, page: Optional[Page] = None) -> None:
+        """Clicks an element reliably using scroll, normal click, bounding-box mouse click, force, and DOM click."""
+        try:
+            locator.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        try:
+            locator.click(timeout=5000)
+            return
+        except Exception:
+            pass
+        if page is not None:
+            try:
+                box = locator.bounding_box(timeout=2000)
+                if box and box["width"] > 0 and box["height"] > 0:
+                    page.mouse.click(box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
+                    return
+            except Exception:
+                pass
+        try:
+            locator.click(force=True, timeout=5000)
+            return
+        except Exception:
+            locator.evaluate("(el) => el.click()")
+
+    def _find_visible_control(self, frame: Frame, candidates: list[Locator]) -> Optional[Locator]:
+        """Returns the first visible locator item among candidate accessibility/CSS locators."""
+        for loc in candidates:
+            try:
+                count = loc.count()
+                for idx in range(count):
+                    item = loc.nth(idx)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        return None
+
+    def _shadow_dom_click_by_label(self, frame: Frame, label_regex: str) -> bool:
+        """
+        Traverses Shadow DOM roots inside a frame, locates a visible control matching label_regex,
+        and clicks its bounding-box center via Playwright mouse.click(x, y).
+        """
+        try:
+            coords = frame.evaluate(
+                """(patternSrc) => {
+                    const re = new RegExp(patternSrc, 'i');
+                    const visited = new Set();
+                    const matches = [];
+                    const walk = (root) => {
+                        if (!root || visited.has(root)) return;
+                        visited.add(root);
+                        const nodes = root.querySelectorAll('button, a, [role="button"], div.btn, input[type="button"], input[type="submit"], *');
+                        for (const el of nodes) {
+                            if (el.shadowRoot) walk(el.shadowRoot);
+                            const tag = (el.tagName || '').toLowerCase();
+                            const role = (el.getAttribute && el.getAttribute('role')) || '';
+                            const isInteractive = tag === 'button' || tag === 'a' || tag === 'input' || role === 'button' || (el.classList && el.classList.contains('btn'));
+                            if (!isInteractive) continue;
+                            const style = window.getComputedStyle(el);
+                            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) continue;
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width <= 0 || rect.height <= 0) continue;
+                            const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                            if (re.test(txt)) {
+                                matches.push({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+                            }
+                        }
+                    };
+                    walk(document);
+                    return matches.length ? matches[0] : null;
+                }""",
+                label_regex,
+            )
+            if not coords:
+                return False
+            offset_x, offset_y = 0.0, 0.0
+            try:
+                frame_el = frame.frame_element()
+                fbox = frame_el.bounding_box()
+                if fbox:
+                    offset_x, offset_y = fbox["x"], fbox["y"]
+            except Exception:
+                pass
+            frame.page.mouse.click(offset_x + float(coords["x"]), offset_y + float(coords["y"]))
+            return True
+        except Exception:
+            return False
+
+    def _find_start_lab_locator(self, frame: Frame) -> Optional[Locator]:
+        """Finds a visible 'Start Lab' control using accessibility-tree, Vocareum ID, and CSS locators."""
+        candidates = [
+            frame.locator("#startawslab, #startlab, [id*='startawslab' i], [id*='startlab' i]"),
+            frame.get_by_role("button", name=re.compile(r"^\s*start\s*lab\s*$", re.I)),
+            frame.get_by_role("link", name=re.compile(r"^\s*start\s*lab\s*$", re.I)),
+            frame.get_by_text(re.compile(r"^\s*Start\s+Lab\s*$", re.I)),
+            frame.locator(
+                "div.btn:has-text('Start Lab'), button:has-text('Start Lab'), "
+                "a:has-text('Start Lab'), [role='button']:has-text('Start Lab')"
+            ),
+        ]
+        return self._find_visible_control(frame, candidates)
+
+    def _dismiss_aws_modal(self) -> None:
+        """Closes any open Vocareum AWS status/credentials modal so toolbar controls are unobstructed."""
+        for frame in self._candidate_frames():
+            for sel in (
+                "#modal-table-report-aws button.close",
+                "#modal-table-report-aws .close",
+                ".modal.in button.close",
+            ):
+                try:
+                    loc = frame.locator(sel)
+                    if loc.count() > 0 and loc.first.is_visible():
+                        self._click_resilient(loc.first, page=frame.page)
+                        frame.page.wait_for_timeout(300)
+                        return
+                except Exception:
+                    continue
+
+    def _is_aws_sandbox_ready(self) -> bool:
+        """
+        Returns True only when the Vocareum AWS sandbox is actively running and finished provisioning:
+        - Start Lab spinner (#awsbtnspinbox) is NOT visible and modal progress is NOT 'in creation'.
+        - A live countdown timer (e.g. '03:59:12' or '2:32') is visible and '--:--' is gone.
+        """
+        for frame in self._candidate_frames():
+            if "vocareum.com" not in (frame.url or "").lower():
+                continue
+            try:
+                spinner = frame.locator("#awsbtnspinbox")
+                if spinner.count() > 0 and spinner.first.is_visible():
+                    return False
+                progress = frame.locator("#report_aws_progress_box")
+                if progress.count() > 0 and progress.first.is_visible():
+                    ptxt = (progress.first.inner_text() or "").lower()
+                    if "in creation" in ptxt or "creating" in ptxt or "starting" in ptxt:
+                        return False
+            except Exception:
+                pass
+
+            try:
+                body_text = frame.locator("body").inner_text(timeout=2000)
+                has_toolbar = "end lab" in body_text.lower() or "start lab" in body_text.lower() or "details" in body_text.lower()
+                if not has_toolbar:
+                    continue
+                if "--:--" in body_text:
+                    continue
+                if re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", body_text):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def start_lab(self, timeout_seconds: Optional[int] = None) -> bool:
+        """Finds and clicks 'Start Lab' across all tabs/frames/Shadow DOM and waits for the live timer."""
+        wait_budget = timeout_seconds if timeout_seconds is not None else self.config.lab_start_timeout_sec
+        self.narrator.say("Starting Vocareum AWS lab", "Locating Start Lab in the Vocareum toolbar.")
+        clicked_start = False
+        discover_deadline = time.monotonic() + 45.0
+
+        while time.monotonic() < discover_deadline:
+            if self._is_aws_sandbox_ready():
+                logger.info("Vocareum AWS sandbox is already active.")
+                self._dismiss_aws_modal()
+                return True
+
+            for frame in self._candidate_frames():
+                start_btn = self._find_start_lab_locator(frame)
+                if start_btn is not None:
+                    self.page = frame.page
+                    if self._is_control_enabled(start_btn):
+                        logger.info("Clicking 'Start Lab' in frame %s", frame.url)
+                        self._click_resilient(start_btn, page=frame.page)
+                        clicked_start = True
+                        break
+                    logger.info("'Start Lab' is currently disabled (lab is booting or already running).")
+                    clicked_start = True
+                    break
+
+                if "vocareum.com" in (frame.url or "").lower():
+                    if self._shadow_dom_click_by_label(frame, r"^\s*Start\s+Lab\s*$"):
+                        self.page = frame.page
+                        logger.info("Clicked 'Start Lab' via Shadow DOM traversal in frame %s", frame.url)
+                        clicked_start = True
+                        break
+
+            if clicked_start:
+                break
+
+            self.page.wait_for_timeout(1000)
+
+        if not clicked_start and not self._is_aws_sandbox_ready():
+            self.inspect_dom()
+            raise RuntimeError("Could not locate 'Start Lab' button in Vocareum frames.")
+
+        logger.info("Waiting up to %ds for Vocareum AWS sandbox to become ready...", wait_budget)
+        ready_deadline = time.monotonic() + float(wait_budget)
+        while time.monotonic() < ready_deadline:
+            if self._is_aws_sandbox_ready():
+                logger.info("Vocareum AWS sandbox is ready.")
+                self._dismiss_aws_modal()
+                return True
+            self.page.wait_for_timeout(2000)
+
+        raise TimeoutError(f"Vocareum AWS sandbox did not become ready within {wait_budget} seconds.")
+
+    def extract_instructions(self) -> str:
+        """Extracts lab instructions from Vocareum frames as Markdown, prioritizing readMeIframe."""
+        selectors = [
+            "#instructions",
+            ".instructions",
+            ".lab-instructions",
+            ".markdown-body",
+            "[class*='instruction']",
+            "main",
+            "body",
+        ]
+        frames = self._candidate_frames()
+        readme_frames = [
+            f for f in frames if "readme" in (f.name or "").lower() or "readme.html" in (f.url or "").lower()
+        ]
+        ordered_frames = readme_frames + [f for f in frames if f not in readme_frames]
+
+        best_md = ""
+        for frame in ordered_frames:
+            is_readme = frame in readme_frames
+            frame_selectors = ["body"] if is_readme else selectors
+            for sel in frame_selectors:
+                try:
+                    loc = frame.locator(sel)
+                    if loc.count() > 0:
+                        html = loc.first.inner_html(timeout=3000)
+                        md = html_to_clean_markdown(html)
+                        if len(md) > len(best_md):
+                            best_md = md
+                except Exception:
+                    continue
+            if is_readme and len(best_md) > 300:
+                break
+        logger.info("Extracted %d characters of lab instructions.", len(best_md))
+        return best_md
+
+    def extract_aws_credentials(self) -> AWSCredentials:
+        """Opens Details -> AWS -> Show in Vocareum and parses temporary AWS CLI credentials."""
+        self.narrator.say("Extracting temporary AWS credentials", "Opening Vocareum Details to retrieve session keys.")
+
+        for frame in self._candidate_frames():
+            detail_btn = self._find_visible_control(
+                frame,
+                [
+                    frame.locator("#reportsdropdown"),
+                    frame.get_by_role("button", name=re.compile(r"^\s*details\b", re.I)),
+                    frame.get_by_role("link", name=re.compile(r"details", re.I)),
+                    frame.locator("div.btn:has-text('Details'), button:has-text('Details'), a:has-text('Details'), [id*='awsdetails' i]"),
+                ],
+            )
+            if detail_btn is not None:
+                self._click_resilient(detail_btn, page=frame.page)
+                frame.page.wait_for_timeout(800)
+                break
+            if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, r"^\s*Details\b"):
+                frame.page.wait_for_timeout(800)
+                break
+
+        # Click either the direct '#showawsbtn' in the Details table or an 'AWS' dropdown menuitem
+        for frame in self._candidate_frames():
+            show_btn = self._find_visible_control(
+                frame,
+                [
+                    frame.locator("#showawsbtn"),
+                    frame.locator("#reports .dropdown-menu [role='button']:has-text('Show'), #reports .dropdown-menu div:has-text('Show')"),
+                ],
+            )
+            if show_btn is not None:
+                self._click_resilient(show_btn, page=frame.page)
+                frame.page.wait_for_timeout(1000)
+                break
+
+            aws_item = self._find_visible_control(
+                frame,
+                [
+                    frame.locator(".dropdown-menu a:has-text('AWS'), .dropdown-menu button:has-text('AWS'), [role='menuitem']:has-text('AWS')"),
+                ],
+            )
+            if aws_item is not None:
+                self._click_resilient(aws_item, page=frame.page)
+                frame.page.wait_for_timeout(1000)
+                break
+
+        # Poll for credentials AJAX response and click any secondary 'Show' button inside the Credentials modal
+        deadline = time.monotonic() + 25.0
+        clicked_modal_show = False
+        while time.monotonic() < deadline:
+            for frame in self._candidate_frames():
+                try:
+                    msg_box = frame.locator("#report_aws_msg_box")
+                    if msg_box.count() > 0 and msg_box.first.is_visible():
+                        if not clicked_modal_show:
+                            modal_show = self._find_visible_control(
+                                frame,
+                                [
+                                    frame.locator("#modal-table-report-aws button:has-text('Show'), #modal-table-report-aws a:has-text('Show'), #modal-table-report-aws [role='button']:has-text('Show')"),
+                                ],
+                            )
+                            if modal_show is not None:
+                                self._click_resilient(modal_show, page=frame.page)
+                                clicked_modal_show = True
+                                frame.page.wait_for_timeout(600)
+
+                        box_text = msg_box.first.inner_text(timeout=2000)
+                        if "AWS_ACCESS_KEY_ID" in box_text or "aws_access_key_id" in box_text:
+                            creds = parse_aws_credentials(box_text, default_region=self.config.aws_default_region)
+                            logger.info("Extracted temporary AWS credentials (region=%s).", creds.region)
+                            self._dismiss_aws_modal()
+                            return creds
+
+                    body_text = frame.locator("body").inner_text(timeout=2000)
+                    if "AWS_ACCESS_KEY_ID" in body_text or "aws_access_key_id" in body_text:
+                        creds = parse_aws_credentials(body_text, default_region=self.config.aws_default_region)
+                        logger.info("Extracted temporary AWS credentials (region=%s).", creds.region)
+                        self._dismiss_aws_modal()
+                        return creds
+                except Exception:
+                    continue
+
+            self.page.wait_for_timeout(800)
+
+        raise RuntimeError("Could not locate AWS CLI credentials in Vocareum Details.")
+
+    def open_aws_console(self) -> Optional[Page]:
+        """Clicks the Vocareum AWS toolbar button to open the federated AWS Console tab."""
+        if self.context is None:
+            return None
+        self._dismiss_aws_modal()
+        for frame in self._candidate_frames():
+            loc = frame.locator(
+                "div.vocbtn2:text-is('AWS'), [role='button']:text-is('AWS'), "
+                "button:text-is('AWS'), #aws-btn, a:text-is('AWS')"
+            )
+            for idx in range(loc.count()):
+                try:
+                    btn = loc.nth(idx)
+                    if not btn.is_visible():
+                        continue
+                    if (btn.get_attribute("id") or "") == "showawsbtn":
+                        continue
+                    if (btn.inner_text() or "").strip().upper() != "AWS":
+                        continue
+                    with self.context.expect_page(timeout=20000) as info:
+                        self._click_resilient(btn, page=frame.page)
+                    console_page = info.value
+                    console_page.wait_for_load_state("domcontentloaded")
+                    logger.info("Opened AWS Console tab: %s", console_page.url)
+                    return console_page
+                except PlaywrightTimeoutError:
+                    continue
+                except Exception:
+                    continue
+        logger.warning("Could not open AWS Console tab automatically; continuing with CLI execution.")
+        return None
+
+    def submit_lab(self, confirm_submit: bool = False) -> dict:
+        """Clicks Submit in Vocareum, confirms any dialog, and polls for the resulting grade."""
+        if confirm_submit:
+            ans = input("\nReady to submit lab in Vocareum. Proceed? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                return {"submitted": False, "passed": False}
+
+        self._dismiss_aws_modal()
+        self.narrator.say("Submitting lab for grading", "Clicking Submit in Vocareum to run the rubric checks.")
+
+        submitted = False
+        for frame in self._candidate_frames():
+            submit_btn = self._find_visible_control(
+                frame,
+                [
+                    frame.locator("#btn-submitasn, #submit-btn"),
+                    frame.get_by_role("button", name=re.compile(r"^\s*Submit\s*$", re.I)),
+                    frame.locator(
+                        "div.vocbtn2:has-text('Submit'), button:has-text('Submit'), "
+                        "a:has-text('Submit'), input[type='submit'][value*='Submit' i]"
+                    ),
+                ],
+            )
+            if submit_btn is not None:
+                self._click_resilient(submit_btn, page=frame.page)
+                submitted = True
+                break
+            if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, r"^\s*Submit\s*$"):
+                submitted = True
+                break
+
+        if not submitted:
+            raise RuntimeError("Could not locate 'Submit' button in Vocareum frames.")
+
+        self.page.wait_for_timeout(1500)
+        for frame in self._candidate_frames():
+            confirm_btn = self._find_visible_control(
+                frame,
+                [
+                    frame.locator(".bootbox button:has-text('Yes'), .bootbox a:has-text('Yes')"),
+                    frame.locator(".modal.in button:has-text('Yes'), .modal.in a:has-text('Yes')"),
+                    frame.locator(".modal.in button:has-text('Confirm'), .modal.in a:has-text('Confirm')"),
+                    frame.locator(".modal.in button:has-text('Submit'), .modal.in a:has-text('Submit')"),
+                    frame.get_by_role("button", name=re.compile(r"^\s*(Yes|Confirm)\s*$", re.I)),
+                ],
+            )
+            if confirm_btn is not None:
+                self._click_resilient(confirm_btn, page=frame.page)
+                break
+
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            grade = self.is_lab_already_submitted()
+            if grade:
+                return {"submitted": True, **grade}
+            for frame in self._candidate_frames():
+                try:
+                    for sel in ("#SubmissionReportStatus", "#SubmissionReportProgress"):
+                        el = frame.locator(sel)
+                        if el.count() > 0 and el.first.is_visible():
+                            parsed = parse_grade_output(el.first.inner_text(timeout=1000))
+                            if parsed:
+                                return {"submitted": True, **parsed}
+                except Exception:
+                    continue
+            self.page.wait_for_timeout(2000)
+
+        return {"submitted": True, "passed": False, "raw": "submitted_pending_grade"}

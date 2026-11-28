@@ -1,0 +1,10 @@
+[
+  {
+    "timestamp_utc": "2026-11-28T09:21:38.582299+00:00",
+    "target": "186-[JAWS]-Lab - Monitoring Infrastructure",
+    "vocareum_url": "https://labs.vocareum.com/main/main.php?m=editor&mode=s&asnid=5826401&stepid=5826403&hideNavBar=1",
+    "dry_run": false,
+    "status": "failed",
+    "error": "401 UNAUTHENTICATED. {'error': {'code': 401, 'message': 'API key not valid. Please pass a valid API key.', 'status': 'UNAUTHENTICATED', 'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo', 'reason': 'ACCESS_TOKEN_TYPE_UNSUPPORTED', 'metadata': {'method': 'google.ai.generativelanguage.v1.GenerativeService.GenerateContent', 'service': 'generativelanguage.googleapis.com'}}]}}"
+  }
+]

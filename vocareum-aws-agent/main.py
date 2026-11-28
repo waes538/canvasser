@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import Page
+
+from browser_manager import BrowserManager
+from config import AgentConfig, setup_logging
+from lab_solver import LabSolver
+from narrator import Narrator
+from vocareum_controller import AWSCredentials, VocareumController
+
+
+def append_result(results_file: Path, entry: dict[str, Any]) -> None:
+    existing: list[dict[str, Any]] = []
+    if results_file.exists():
+        try:
+            loaded = json.loads(results_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                existing = loaded
+        except Exception:
+            existing = []
+    existing.append(entry)
+    results_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def is_lab_completed_in_results(results_file: Path, label: str) -> bool:
+    if not results_file.exists():
+        return False
+    try:
+        loaded = json.loads(results_file.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            return False
+        target_norm = label.strip().lower()
+        for entry in loaded:
+            if entry.get("status") != "submitted":
+                continue
+            sub = entry.get("submission") or {}
+            if sub.get("passed") is not True:
+                continue
+            recorded = str(entry.get("target") or entry.get("lab_name") or "").strip().lower()
+            if recorded and (target_norm in recorded or recorded in target_norm):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def clear_aws_env() -> None:
+    for key in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_DEFAULT_REGION",
+        "AWS_REGION",
+    ):
+        os.environ.pop(key, None)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Autonomous Canvas LMS + Vocareum AWS Lab Agent")
+    parser.add_argument("--labs", nargs="+", help="Ordered list of Canvas lab title prefixes/substrings or URLs.")
+    parser.add_argument("--lab-name", help="Substring of a single Canvas module item name.")
+    parser.add_argument("--lab-url", help="Direct Canvas assignment URL or labs.vocareum.com URL.")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned AWS CLI actions without executing.")
+    parser.add_argument("--confirm-submit", action="store_true", help="Ask confirmation before clicking Submit.")
+    parser.add_argument("--skip-submit", action="store_true", help="Run tasks without submitting the lab.")
+    parser.add_argument("--force-rerun", action="store_true", help="Re-run labs even if already graded 1/1.")
+    parser.add_argument("--stop-on-error", action="store_true", help="Stop batch if any lab fails.")
+    parser.add_argument("--inspect-dom", action="store_true", help="Dump Vocareum iframe DOM and exit.")
+    parser.add_argument("--headless", action="store_true", help="Run Chromium headless.")
+    parser.add_argument("--narrate", action=argparse.BooleanOptionalAction, default=False, help="Enable voice narration.")
+    parser.add_argument("--env-file", default=".env", help="Path to .env file.")
+    return parser.parse_args()
+
+
+def process_vocareum_page(
+    voc_page: Page,
+    label: str,
+    args: argparse.Namespace,
+    config: AgentConfig,
+    browser: BrowserManager,
+    narrator: Narrator,
+    logger: logging.Logger,
+) -> bool:
+    checkpoint_file = config.logs_dir / "checkpoints.json"
+    run_record: dict[str, Any] = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "target": label,
+        "vocareum_url": voc_page.url,
+        "dry_run": args.dry_run,
+        "status": "started",
+    }
+    try:
+        vocareum = VocareumController(voc_page, browser.context, config, narrator=narrator)
+        if args.inspect_dom:
+            vocareum.inspect_dom()
+            return True
+
+        existing_grade = vocareum.is_lab_already_submitted()
+        if existing_grade and not args.force_rerun and not args.dry_run:
+            logger.info("Skipping '%s' — already graded (%s/%s).", label, existing_grade.get("score"), existing_grade.get("max_score"))
+            browser.close_lab_tabs()
+            return True
+
+        has_aws_sandbox = vocareum.start_lab()
+        instructions_md = vocareum.extract_instructions()
+        solver = LabSolver(config, narrator=narrator)
+
+        if args.dry_run:
+            plan = solver.plan_tasks(instructions_md, region=config.aws_default_region)
+            print("\n" + solver.format_dry_run_plan(plan))
+            run_record["status"] = "dry_run_completed"
+            run_record["clanned_tasks"] = [t.model_dump() for t in plan.tasks]
+            append_result(config.results_file, run_record)
+            return True
+
+        creds: AWSCredentials | None = None
+        aws_console_page = None
+        if has_aws_sandbox:
+            creds = vocareum.extract_aws_credentials()
+            aws_console_page = vocareum.open_aws_console()
+            browser.aws_console_page = aws_console_page
+
+        region = creds.region if creds else config.aws_default_region
+        plan = solver.plan_tasks(instructions_md, region=region)
+        task_results = solver.execute_plan(
+            plan,
+            creds,
+            aws_console_page=aws_console_page,
+            checkpoint_file=checkpoint_file,
+            lab_key=label,
+        )
+        run_record["tasks"] = task_results
+
+        if not all(t["status"] == "passed" for t in task_results):
+            logger.warning("One or more tasks did not pass verification for '%s'; submitting anyway to check rubric.", label)
+
+        if args.skip_submit or not has_aws_sandbox:
+            run_record["status"] = "completed_without_submit"
+            append_result(config.results_file, run_record)
+            return True
+
+        grade_result = vocareum.submit_lab(confirm_submit=args.confirm_submit)
+        run_record["submission"] = grade_result
+        run_record["status"] = "submitted" if grade_result.get("submitted") else "submit_aborted"
+        append_result(config.results_file, run_record)
+        browser.close_lab_tabs()
+        return True
+    except Exception as exc:
+        logger.exception("Lab '%s' failed: %s", label, exc)
+        browser.capture_screenshot(voc_page, f"failure_{label}")
+        run_record["status"] = "failed"
+        run_record["error"] = str(exc)
+        append_result(config.results_file, run_record)
+        return False
+    finally:
+        clear_aws_env()
+
+
+def main() -> int:
+    args = parse_args()
+    config = AgentConfig.from_env(env_path=args.env_file, headless=args.headless, voice_enabled=args.narrate)
+    logger = setup_logging(config.logs_dir)
+
+    requested_labs: list[str] = list(args.labs or [])
+    if args.lab_url:
+        requested_labs.append(args.lab_url)
+    elif args.lab_name:
+        requested_labs.append(args.lab_name)
+
+    failures = 0
+    with Narrator(enabled=config.voice_enabled, rate=config.voice_rate, voice=config.voice_name) as narrator:
+        with BrowserManager(config, narrator=narrator) as browser:
+            if not requested_labs:
+                requested_labs = browser.prompt_unsubmitted_labs()
+                if not requested_labs: 
+                    return 0
+
+            for idx, target in enumerate(requested_labs, start=1):
+                if not args.force_rerun and not args.dry_run and is_lab_completed_in_results(config.results_file, target):
+                    logger.info("=== Skipping Lab %d/%d '%s' (already passed 1/1 in results.json) ===", idx, len(requested_labs), target)
+                    continue
+                logger.info("=== Queued Lab %d/%d: %s ===", idx, len(requested_labs), target)
+                try:
+                    is_url = target.lower().startswith(("http://", "https://"))
+                    voc_page, resolved_title = browser.navigate_to_lab(
+                        lab_url=(target if is_url else None),
+                        lab_name=(None if is_url else target),
+                    )
+                    ok = process_vocareum_page(voc_page, resolved_title, args, config, browser, narrator, logger)
+                    if not ok:
+                        failures += 1
+                        if args.stop_on_error:
+                            break
+                except Exception as exc:
+                    failures += 1
+                    logger.exception("Could not open queued lab '%s': %s", target, exc)
+                    if args.stop_on_error:
+                        break
+
+    logger.info("Batch finished (failures=%d).", failures)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
