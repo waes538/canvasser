@@ -96,8 +96,9 @@ def main() -> int:
         sys.argv.append("--confirm-submit")
     if args.headless:
         sys.argv.append("--headless")
-    if not args.narrate:
-        sys.argv.append("--no-narrate")
+    # Always pass the choice explicitly: main.py's flag defaults to False, so omitting
+    # --narrate silently turned narration off no matter what the environment said.
+    sys.argv.append("--narrate" if args.narrate else "--no-narrate")
     # Delegate to the original entry point.
     return _main()
 

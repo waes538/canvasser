@@ -471,9 +471,15 @@ class LabSolver:
             lines.append("")
         return "\n".join(lines)
 
+    def _announce(self, text: str, reason: Optional[str] = None) -> None:
+        """Prints a step plainly and speaks it, so a run reads like progress instead of a log."""
+        print(text, flush=True)
+        self.narrator.say(text, reason)
+
     @retry_on_transient(max_attempts=4, initial_delay=2.0, backoff=2.0)
     def _run_aws_cli(self, command: str, env: dict[str, str]) -> str:
         logger.info("Executing AWS CLI: %s", command)
+        print(f"    $ {command}", flush=True)
         res = subprocess.run(command, shell=True, env=env, capture_output=True, text=True, check=True, timeout=300)
         return (res.stdout or "").strip()
 
@@ -629,7 +635,9 @@ class LabSolver:
         env.update(creds.to_env_dict())
         session = self._build_boto3_session(creds)
         results: list[dict[str, Any]] = []
-        for task in plan.tasks:
+        total = len(plan.tasks)
+        self._announce(f"Executing {total} task{'s' if total != 1 else ''} for '{plan.lab_title}'.")
+        for position, task in enumerate(plan.tasks, start=1):
             task_key = self._task_key(task)
             # The task id is accepted too, so checkpoints written before stable keys still resume.
             if task_key in completed_ids or task.id in completed_ids:
@@ -637,7 +645,7 @@ class LabSolver:
                 results.append({"id": task.id, "title": task.title, "rationale": task.rationale, "status": "passed", "details": "Resumed from checkpoint."})
                 continue
             logger.info("--- Starting task %s: %s ---", task.id, task.title)
-            self.narrator.say(f"Running {task.title}", task.rationale or task.description)
+            self._announce(f"[{position}/{total}] {task.title}", task.rationale or task.description)
             status, details = "pending", ""
             try:
                 if task.execution_mode == "console_ui":
@@ -663,4 +671,6 @@ class LabSolver:
                 self._save_checkpoint(checkpoint_file, lab_key or plan.lab_title, task_key)
             results.append({"id": task.id, "title": task.title, "rationale": task.rationale, "status": status, "details": details})
             logger.info("Task %s finished with status=%s", task.id, status)
+            # Spoken only: the terminal already shows the command output for this task.
+            self.narrator.say(f"Task {position} of {total} {'passed' if status == 'passed' else 'did not verify'}")
         return results

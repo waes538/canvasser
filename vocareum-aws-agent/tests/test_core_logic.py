@@ -607,6 +607,57 @@ class CoreLogicTests(unittest.TestCase):
             browser_cls.assert_not_called()
             self.assertFalse((workdir / "results.json").exists())
 
+    def test_run_lab_forwards_narration_to_main(self) -> None:
+        """main.py's --narrate defaults to False, so the flag must be passed explicitly."""
+        seen: dict[str, list[str]] = {}
+
+        def fake_main() -> int:
+            seen["argv"] = list(sys.argv)
+            return 0
+
+        with mock.patch.object(sys, "argv", ["run_lab.py", "--labs", "174"]), mock.patch.object(
+            run_lab_launcher, "_main", fake_main
+        ):
+            self.assertEqual(run_lab_launcher.main(), 0)
+        self.assertIn("--narrate", seen["argv"])
+
+    def test_run_lab_forwards_no_narrate(self) -> None:
+        seen: dict[str, list[str]] = {}
+
+        def fake_main() -> int:
+            seen["argv"] = list(sys.argv)
+            return 0
+
+        with mock.patch.object(sys, "argv", ["run_lab.py", "--labs", "174", "--no-narrate"]), mock.patch.object(
+            run_lab_launcher, "_main", fake_main
+        ):
+            self.assertEqual(run_lab_launcher.main(), 0)
+        self.assertIn("--no-narrate", seen["argv"])
+        self.assertNotIn("--narrate", seen["argv"])
+
+    def test_solver_announces_each_task_with_position(self) -> None:
+        """A run should print numbered step lines, not only timestamped log records."""
+        buffer = io.StringIO()
+        with temp_agent_config() as (cfg, _workdir):
+            solver = LabSolver(cfg, llm_client=LLMClient(cfg), narrator=Narrator(enabled=False))
+            task = LabTask(
+                id="1",
+                title="Create the bucket",
+                description="d",
+                rationale="r",
+                execution_mode="aws_cli",
+                aws_cli_commands=[],
+                boto3_calls=[],
+            )
+            plan = ExecutionPlan(lab_title="Demo lab", tasks=[task], summary="s")
+            creds = AWSCredentials("AKIAIOSFODNN7EXAMPLE", "secret", "token", "us-west-2")
+            with mock.patch("sys.stdout", buffer), mock.patch.object(
+                solver, "_verify_task", return_value=(True, "ok")
+            ):
+                solver.execute_plan(plan, creds)
+        output = buffer.getvalue()
+        self.assertIn("[1/1] Create the bucket", output)
+
     def test_handoff_command_reports_a_bad_numeric_setting_cleanly(self) -> None:
         stream = io.StringIO()
         logger = self._capture_logger(stream)
