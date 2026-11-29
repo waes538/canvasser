@@ -980,11 +980,99 @@ class VocareumController:
             pass
         return "\n".join(chunks)
 
+    def _clear_aws_cookies(self) -> None:
+        """Expires cookies for AWS domains, leaving Canvas's session alone.
+
+        Vocareum federates into a different AWS account per lab. A console session left in the
+        profile makes AWS answer the next lab with 'You must first log out before logging into a
+        different AWS account', which reads as a broken lab rather than a stale sign-in.
+        """
+        if self.context is None:
+            return
+        try:
+            cookies = self.context.cookies()
+        except Exception as exc:
+            logger.debug("Could not read cookies before opening the console: %s", exc)
+            return
+        stale = [
+            {
+                "name": cookie["name"],
+                "value": "",
+                "domain": cookie["domain"],
+                "path": cookie.get("path", "/"),
+                "expires": 0,
+                "secure": cookie.get("secure", True),
+                "httpOnly": cookie.get("httpOnly", False),
+            }
+            for cookie in cookies
+            if "aws.amazon.com" in cookie.get("domain", "") or "amazonaws.com" in cookie.get("domain", "")
+        ]
+        if not stale:
+            return
+        try:
+            self.context.add_cookies(stale)
+        except Exception:
+            # Some cookies carry attributes (SameSite=None without Secure) that the API rejects;
+            # retry with just the fields needed to expire them.
+            stripped = [{k: v for k, v in c.items() if k in ("name", "value", "domain", "path", "expires")} for c in stale]
+            try:
+                self.context.add_cookies(stripped)
+            except Exception as exc:
+                logger.debug("Could not expire stale AWS cookies: %s", exc)
+                return
+        logger.info("Expired %d stale AWS cookie(s) so this lab's account can sign in.", len(stale))
+
+    @staticmethod
+    def aws_account_switch_blocked(page: Page) -> bool:
+        """True when AWS refused to sign in because another account is still signed in."""
+        try:
+            text = page.locator("body").inner_text(timeout=4000).lower()
+        except Exception:
+            return False
+        return "must first log out" in text or "log out before logging into a different" in text
+
+    def _follow_aws_logout_link(self, page: Page) -> None:
+        for selector in ("a:has-text('here')", "a[href*='logout']", "a:has-text('Log out')"):
+            try:
+                link = page.locator(selector)
+                if link.count() > 0 and link.first.is_visible():
+                    self._click_resilient(link.first, page=page)
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                continue
+
     def open_aws_console(self) -> Optional[Page]:
         """Clicks the Vocareum AWS toolbar button to open the federated AWS Console tab."""
         if self.context is None:
             return None
         self._dismiss_aws_modal()
+        self._clear_aws_cookies()
+        console_page = self._click_aws_console_button()
+        if console_page is not None and self.aws_account_switch_blocked(console_page):
+            # The previous lab's console session is still live; drop it and try the button again.
+            logger.info("AWS refused the account switch; signing out of the previous console first.")
+            try:
+                self._follow_aws_logout_link(console_page)
+                self._clear_aws_cookies()
+                console_page.close()
+            except Exception as exc:
+                logger.debug("Could not clear the previous AWS session: %s", exc)
+            console_page = self._click_aws_console_button()
+            if console_page is not None and self.aws_account_switch_blocked(console_page):
+                logger.warning(
+                    "AWS still reports another account signed in; continuing with CLI execution "
+                    "(open the console tab and sign out manually if a task needs it)."
+                )
+        return console_page
+
+    def _click_aws_console_button(self) -> Optional[Page]:
+        """Clicks the toolbar's AWS button and returns the console tab it opens."""
+        if self.context is None:
+            return None
         for frame in self._candidate_frames():
             loc = frame.locator(
                 "div.vocbtn2:text-is('AWS'), [role='button']:text-is('AWS'), "

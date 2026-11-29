@@ -1086,6 +1086,31 @@ class CoreLogicTests(unittest.TestCase):
             titles = browser_manager_module.graded_lab_titles(results)
         self.assertEqual(titles, ["174-Lab A"])
 
+    def test_stale_aws_cookies_are_expired_but_canvas_is_kept(self) -> None:
+        """A previous lab's console session blocks the next account from signing in."""
+        context = mock.Mock()
+        context.cookies.return_value = [
+            {"name": "_normandy_session", "value": "abc", "domain": ".instructure.com", "path": "/"},
+            {"name": "aws-creds", "value": "x", "domain": ".aws.amazon.com", "path": "/"},
+            {"name": "aws-userInfo", "value": "y", "domain": "signin.aws.amazon.com", "path": "/"},
+            {"name": "session", "value": "z", "domain": ".amazonaws.com", "path": "/"},
+        ]
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), context, cfg)
+            controller._clear_aws_cookies()
+        written = context.add_cookies.call_args[0][0]
+        self.assertEqual({c["name"] for c in written}, {"aws-creds", "aws-userInfo", "session"})
+        self.assertTrue(all(c["expires"] == 0 for c in written))
+
+    def test_aws_account_switch_block_is_detected(self) -> None:
+        page = mock.Mock()
+        page.locator.return_value.inner_text.return_value = (
+            "Amazon Web Services Sign In You must first log out before logging into a different AWS account."
+        )
+        self.assertTrue(VocareumController.aws_account_switch_blocked(page))
+        page.locator.return_value.inner_text.return_value = "AWS Management Console"
+        self.assertFalse(VocareumController.aws_account_switch_blocked(page))
+
     def test_ui_settle_pauses_before_acting(self) -> None:
         page = mock.Mock()
         with temp_agent_config() as (cfg, _workdir):
