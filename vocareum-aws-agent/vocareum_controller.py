@@ -446,27 +446,7 @@ class VocareumController:
         """Opens Details -> AWS -> Show in Vocareum and parses temporary AWS CLI credentials."""
         self.narrator.say("Extracting temporary AWS credentials", "Opening Vocareum Details to retrieve session keys.")
 
-        for frame in self._candidate_frames():
-            detail_btn = self._find_visible_control(
-                frame,
-                [
-                    frame.locator("#reportsdropdown"),
-                    frame.get_by_role("button", name=re.compile(r"^\s*details\b", re.I)),
-                    frame.get_by_role("link", name=re.compile(r"details", re.I)),
-                    frame.locator(
-                        "div.btn:has-text('Details'), button:has-text('Details'), a:has-text('Details'), "
-                        "div.vocbtn2:has-text('Details'), [class*='vocbtn']:has-text('Details'), "
-                        "[id*='awsdetails' i], [id*='details' i]"
-                    ),
-                ],
-            )
-            if detail_btn is not None:
-                self._click_resilient(detail_btn, page=frame.page)
-                frame.page.wait_for_timeout(800)
-                break
-            if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, r"^\s*Details\b"):
-                frame.page.wait_for_timeout(800)
-                break
+        self._open_credentials_panel()
 
         # Click either the direct '#showawsbtn' in the Details table or an 'AWS' dropdown menuitem
         for frame in self._candidate_frames():
@@ -547,6 +527,71 @@ class VocareumController:
             f"(checked: {where}). Open Details > AWS in the Vocareum toolbar yourself to confirm the keys "
             "are on screen; if they only appear after a click this agent does not make, report the button label."
         )
+
+    # Ordered by how specifically each label names the key panel. Vocareum moves this control
+    # between builds and labs, so match the label rather than a position in the toolbar.
+    CREDENTIAL_PANEL_LABELS = (
+        r"aws\s*details",
+        r"aws\s*(?:cli|credentials?|access\s*keys?)",
+        r"credentials?",
+    )
+
+    def _open_credentials_panel(self) -> bool:
+        """Clicks the control that reveals the AWS keys, wherever this lab puts it.
+
+        The toolbar next to it carries a plain 'Details' (submission count, allowed submissions,
+        due date) and Canvas pages have their own 'Details' button, so a loose match opens the
+        wrong dialog and the keys never appear.
+        """
+        for pattern in self.CREDENTIAL_PANEL_LABELS:
+            regex = re.compile(pattern, re.I)
+            for frame in self._candidate_frames():
+                try:
+                    control = self._find_visible_control(
+                        frame,
+                        [
+                            frame.get_by_role("button", name=regex),
+                            frame.get_by_role("link", name=regex),
+                            frame.get_by_text(regex),
+                        ],
+                    )
+                except Exception:
+                    control = None
+                if control is not None:
+                    logger.info("Opening the AWS credentials panel via %r in frame %s", pattern, frame.url)
+                    self._click_resilient(control, page=frame.page)
+                    frame.page.wait_for_timeout(1200)
+                    return True
+                if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, pattern):
+                    frame.page.wait_for_timeout(1200)
+                    return True
+
+        logger.warning("No AWS credentials control matched; falling back to a generic 'Details' control.")
+        return self._click_generic_details()
+
+    def _click_generic_details(self) -> bool:
+        """Last-resort fallback for builds that only expose a plain 'Details' control."""
+        for frame in self._candidate_frames():
+            detail_btn = self._find_visible_control(
+                frame,
+                [
+                    frame.locator("#reportsdropdown"),
+                    frame.locator(
+                        "div.btn:has-text('Details'), button:has-text('Details'), a:has-text('Details'), "
+                        "div.vocbtn2:has-text('Details'), [class*='vocbtn']:has-text('Details'), "
+                        "[id*='awsdetails' i]"
+                    ),
+                    frame.get_by_role("button", name=re.compile(r"^\s*details\b", re.I)),
+                ],
+            )
+            if detail_btn is not None:
+                self._click_resilient(detail_btn, page=frame.page)
+                frame.page.wait_for_timeout(800)
+                return True
+            if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, r"^\s*Details\b"):
+                frame.page.wait_for_timeout(800)
+                return True
+        return False
 
     CREDENTIAL_MARKERS = ("AWS_ACCESS_KEY_ID", "aws_access_key_id")
 

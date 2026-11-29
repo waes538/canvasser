@@ -151,6 +151,29 @@ class FakeLocatorList:
         return self._items[0].inner_text(timeout) if self._items else ""
 
 
+class LabeledFrame:
+    """Frame double that answers accessibility-by-role and by-text lookups."""
+
+    def __init__(self, by_role: dict | None = None, by_text: dict | None = None) -> None:
+        self._by_role = by_role or {}
+        self._by_text = by_text or {}
+        self.page = mock.Mock()
+        self.url = "https://labs.vocareum.com/main/main.php?m=clabide&mode=s"
+
+    @staticmethod
+    def _key(name: object) -> str:
+        return getattr(name, "pattern", str(name))
+
+    def get_by_role(self, role: str, name: object = None) -> FakeLocatorList:
+        return FakeLocatorList(self._by_role.get((role, self._key(name)), []))
+
+    def get_by_text(self, pattern: object) -> FakeLocatorList:
+        return FakeLocatorList(self._by_text.get(self._key(pattern), []))
+
+    def locator(self, selector: str) -> FakeLocatorList:
+        return FakeLocatorList([])
+
+
 class FakeFrameBySelector:
     def __init__(self, mapping: dict[str, list[FakeItem]]) -> None:
         self._mapping = mapping
@@ -786,6 +809,31 @@ class CoreLogicTests(unittest.TestCase):
                 with self.assertRaises(browser_manager_module.CanvasLoginRequired) as ctx:
                     manager.prompt_unsubmitted_labs()
             self.assertIn("--labs", str(ctx.exception))
+
+    def test_aws_details_is_preferred_over_the_plain_details_button(self) -> None:
+        """'Details' opens submission metadata; the keys are behind 'AWS Details'."""
+        aws_item = FakeItem(text="AWS Details")
+        frame = LabeledFrame(by_role={("button", r"aws\s*details"): [aws_item]})
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]), mock.patch.object(
+                controller, "_click_resilient"
+            ) as click:
+                opened = controller._open_credentials_panel()
+        self.assertTrue(opened)
+        self.assertIs(click.call_args[0][0], aws_item)
+
+    def test_generic_details_is_only_used_when_no_aws_control_exists(self) -> None:
+        plain = FakeItem(text="Details")
+        frame = LabeledFrame(by_role={("button", r"^\s*details\b"): [plain]})
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]), mock.patch.object(
+                controller, "_click_resilient"
+            ) as click:
+                opened = controller._open_credentials_panel()
+        self.assertTrue(opened)
+        self.assertIs(click.call_args[0][0], plain)
 
     def test_credentials_are_read_from_a_textarea_value(self) -> None:
         """A credentials panel in a textarea must not look empty: inner_text() returns ''."""
