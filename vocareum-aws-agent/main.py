@@ -138,6 +138,11 @@ def process_vocareum_page(
         existing_grade = vocareum.is_lab_already_submitted()
         if existing_grade and not args.force_rerun and not args.dry_run:
             logger.info("Skipping '%s' — already graded (%s/%s).", label, existing_grade.get("score"), existing_grade.get("max_score"))
+            # Remember the grade here, so the picker stops offering this lab on later runs even
+            # when Canvas never marked the item submitted.
+            run_record["status"] = "submitted"
+            run_record["submission"] = existing_grade
+            record_result(config.results_file, run_record, logger)
             # An already-graded lab can still be sitting there with its sandbox running.
             try:
                 vocareum.end_lab()

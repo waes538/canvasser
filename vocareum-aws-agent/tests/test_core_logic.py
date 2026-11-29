@@ -1003,6 +1003,34 @@ class CoreLogicTests(unittest.TestCase):
             with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
                 self.assertFalse(controller._click_aws_cli_show())
 
+    def test_picker_hides_labs_a_run_already_graded(self) -> None:
+        """Canvas does not always mark an LTI item submitted, so our own history decides."""
+        items = [
+            {"title": "174-[JAWS]-Lab - Monitoring Infrastructure"},
+            {"title": "175-[JAWS]-Lab - Networking"},
+        ]
+        todo, done = browser_manager_module.BrowserManager._split_already_graded(
+            items, ["174-[JAWS]-Lab - Monitoring Infrastructure"]
+        )
+        self.assertEqual([i["title"] for i in todo], ["175-[JAWS]-Lab - Networking"])
+        self.assertEqual([i["title"] for i in done], ["174-[JAWS]-Lab - Monitoring Infrastructure"])
+
+    def test_graded_lab_titles_need_a_passing_submission(self) -> None:
+        with temp_agent_config() as (_cfg, workdir):
+            results = workdir / "results.json"
+            results.write_text(
+                json.dumps(
+                    [
+                        {"status": "submitted", "target": "174-Lab A", "submission": {"passed": True}},
+                        {"status": "submitted", "target": "175-Lab B", "submission": {"passed": False}},
+                        {"status": "failed", "target": "176-Lab C"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            titles = browser_manager_module.graded_lab_titles(results)
+        self.assertEqual(titles, ["174-Lab A"])
+
     def test_end_lab_clicks_the_toolbar_button_and_confirms(self) -> None:
         """Submitting leaves the sandbox running, so the session has to be ended explicitly."""
         frame = FakeFrameBySelector({})

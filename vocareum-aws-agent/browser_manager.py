@@ -27,6 +27,29 @@ class CanvasLoginRequired(RuntimeError):
     """Raised when Canvas needs a human SSO/MFA login and this run cannot prompt for one."""
 
 
+def graded_lab_titles(results_file: Path) -> list[str]:
+    """Lab titles that an earlier run submitted with a passing grade."""
+    try:
+        path = Path(results_file)
+        if not path.exists():
+            return []
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(loaded, list):
+        return []
+    titles: list[str] = []
+    for entry in loaded:
+        if not isinstance(entry, dict) or entry.get("status") != "submitted":
+            continue
+        if (entry.get("submission") or {}).get("passed") is not True:
+            continue
+        label = str(entry.get("target") or entry.get("lab_name") or "").strip()
+        if label:
+            titles.append(label)
+    return titles
+
+
 def _stdin_is_interactive() -> bool:
     """True only when a human can actually answer a prompt (a real terminal is attached)."""
     return bool(sys.stdin) and getattr(sys.stdin, "isatty", lambda: False)()
@@ -254,8 +277,17 @@ class BrowserManager:
             )
         page = self.ensure_canvas_authenticated()
         unsubmitted = self.list_unsubmitted_labs(page)
+        # Canvas only marks an item submitted when the LTI reports completion back, which it often
+        # does not, so a finished lab can still be listed. Our own graded history is the reliable
+        # half of that check.
+        unsubmitted, already_graded = self._split_already_graded(unsubmitted, self._graded_lab_titles())
+        for item in already_graded:
+            print(f"  [already graded] {item['title']}")
         if not unsubmitted:
-            print("\nAll Canvas labs appear to be completed (1/1 or checkmark)!")
+            if already_graded:
+                print("\nNothing left to run: every listed lab was already graded by an earlier run.")
+            else:
+                print("\nAll Canvas labs appear to be completed (1/1 or checkmark)!")
             return []
 
         print("\nUnsubmitted Canvas Labs (completed 1/1 & checkmarked items excluded):")
@@ -277,6 +309,21 @@ class BrowserManager:
             else:
                 chosen.append(token)
         return chosen
+
+    def _graded_lab_titles(self) -> list[str]:
+        """Lab titles that an earlier run submitted with a passing grade."""
+        return graded_lab_titles(self.config.results_file)
+
+    @staticmethod
+    def _split_already_graded(items: list[dict], graded_titles: list[str]) -> tuple[list[dict], list[dict]]:
+        """Splits picker rows into (still to do, already graded by an earlier run)."""
+        graded = [title.strip().lower() for title in graded_titles if title and title.strip()]
+
+        def is_done(item: dict) -> bool:
+            title = str(item.get("title") or "").strip().lower()
+            return bool(title) and any(g in title or title in g for g in graded)
+
+        return [item for item in items if not is_done(item)], [item for item in items if is_done(item)]
 
     def _find_matching_open_vocareum_tab(self, lab_name: str) -> Optional[Page]:
         if self.context is None:
