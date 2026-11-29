@@ -14,6 +14,20 @@ except ImportError:
         return None
 
 
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    """Reads an integer environment variable, raising a clear message instead of a bare ValueError."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}={raw!r} is not a whole number. Unset it or use an integer.") from exc
+    if value < minimum:
+        raise ValueError(f"{name}={value} must be at least {minimum}.")
+    return value
+
+
 @dataclass(frozen=True)
 class AgentConfig:
     canvas_modules_url: str
@@ -42,17 +56,22 @@ class AgentConfig:
         headless: bool = False,
         voice_enabled: bool | None = None,
     ) -> "AgentConfig":
-        if env_path is not None:
-            load_dotenv(dotenv_path=env_path, override=True)
-        else:
-            load_dotenv(override=True)
+        # The README keeps the agent's .env next to this module, while run_lab.py is usually
+        # started from the repository root, so try the requested path first and then fall back.
+        candidates = [Path(env_path) if env_path is not None else Path(".env")]
+        candidates.append(Path(__file__).resolve().parent / ".env")
+        for candidate in candidates:
+            if candidate.is_file():
+                load_dotenv(dotenv_path=candidate, override=True)
+                break
 
         provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
         default_models = {
             "gemini": "gemini-2.5-flash",
             "openai": "gpt-4o",
             "anthropic": "claude-3-5-sonnet-latest",
-            "ollama": "llama3.1",
+            # Matches the model the README tells people to pull.
+            "ollama": "qwen2.5-coder:7b",
         }
         model = os.getenv("LLM_MODEL", "").strip() or default_models.get(provider, "gemini-2.5-flash")
 
@@ -64,8 +83,8 @@ class AgentConfig:
                 "CANVAS_MODULES_URL",
                 "https://awsrestart.instructure.com/courses/4661/modules",
             ).strip(),
-            lab_start_timeout_sec=int(os.getenv("LAB_START_TIMEOUT_SEC", "600")),
-            poll_interval_sec=int(os.getenv("POLL_INTERVAL_SEC", "5")),
+            lab_start_timeout_sec=_env_int("LAB_START_TIMEOUT_SEC", 600, minimum=1),
+            poll_interval_sec=_env_int("POLL_INTERVAL_SEC", 5, minimum=1),
             browser_session_dir=Path(os.getenv("BROWSER_SESSION_DIR", "./browser_session")),
             screenshots_dir=Path(os.getenv("SCREENSHOTS_DIR", "./screenshots")),
             logs_dir=Path(os.getenv("LOGS_DIR", "./logs")),
@@ -77,9 +96,11 @@ class AgentConfig:
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip(),
             ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip(),
             aws_default_region=os.getenv("AWS_DEFAULT_REGION", "us-east-1").strip(),
-            headless=headless,
+            # The CLI flag wins, but HEADLESS=true in the environment must also work: it is what the
+            # "no display" diagnostic tells people to set.
+            headless=headless or os.getenv("HEADLESS", "").strip().lower() in {"1", "true", "yes", "on"},
             voice_enabled=resolved_voice_enabled,
-            voice_rate=int(os.getenv("VOICE_RATE", "185")),
+            voice_rate=_env_int("VOICE_RATE", 185, minimum=1),
             voice_name=os.getenv("VOICE_NAME", "").strip(),
         )
 
@@ -103,7 +124,12 @@ def setup_logging(logs_dir: Path, level: int = logging.INFO) -> logging.Logger:
 
     root_logger = logging.getLogger("vocareum_agent")
     root_logger.setLevel(level)
-    root_logger.handlers.clear()
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
 
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)

@@ -75,6 +75,9 @@ source venv/bin/activate
 # Ensure the script is executable
 chmod +x run_lab.py
 
+# No --labs: prints the unsubmitted Canvas labs as a numbered list and asks which to run
+./run_lab.py --narrate
+
 # Run a single lab (dry‑run to see the plan)
 ./run_lab.py --labs "189-[JAWS]" --dry-run
 

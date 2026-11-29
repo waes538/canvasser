@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,15 @@ from config import AgentConfig
 from narrator import Narrator
 
 logger = logging.getLogger("vocareum_agent.browser")
+
+class CanvasLoginRequired(RuntimeError):
+    """Raised when Canvas needs a human SSO/MFA login and this run cannot prompt for one."""
+
+
+def _stdin_is_interactive() -> bool:
+    """True only when a human can actually answer a prompt (a real terminal is attached)."""
+    return bool(sys.stdin) and getattr(sys.stdin, "isatty", lambda: False)()
+
 
 SSO_URL_MARKERS = (
     "login",
@@ -80,7 +90,9 @@ class BrowserManager:
             logger.warning("Could not restore saved session state: %s", exc)
 
     def start(self) -> None:
-        """Launches Chromium with a persistent user profile."""
+        """Launches Chromium with a persistent user profile (safe to call twice)."""
+        if self.context is not None:
+            return
         self.config.ensure_directories()
         session_dir = self.config.browser_session_dir.resolve()
         logger.info("Launching Chromium at %s (headless=%s)", session_dir, self.config.headless)
@@ -168,14 +180,24 @@ class BrowserManager:
             page.wait_for_timeout(500)
 
         if self._is_login_or_sso_page(page) or modules.count() == 0:
-            print("\nMANUAL LOGIN REQUIRED: Complete SSO/MFA in Chromium, then press ENTER here.")
-            input("Press ENTER after login completes... ")
-            if "instructure.com" not in page.url.lower():
-                page.goto(self.config.canvas_modules_url, wait_until="domcontentloaded")
+            self._request_manual_login(page)
 
         expect(modules.first).to_be_visible(timeout=60000)
         self.save_session_state()
         return page
+
+    def _request_manual_login(self, page: Page) -> None:
+        """Pauses for manual SSO/MFA when a human is present, else fails with an actionable error."""
+        if not _stdin_is_interactive():
+            raise CanvasLoginRequired(
+                "Canvas requires an interactive SSO/MFA login, but this run has no terminal to prompt in. "
+                f"Log in once from a desktop session so the session is saved to {self._state_file}, "
+                f"or place a valid storage_state.json in {self.config.browser_session_dir.resolve()} and re-run."
+            )
+        print("\nMANUAL LOGIN REQUIRED: Complete SSO/MFA in Chromium, then press ENTER here.")
+        input("Press ENTER after login completes... ")
+        if "instructure.com" not in page.url.lower():
+            page.goto(self.config.canvas_modules_url, wait_until="domcontentloaded")
 
     def list_unsubmitted_labs(self, page: Page) -> list[dict]:
         """Scans Canvas Modules and returns ONLY unsubmitted labs (excludes checkmarks, 'Submitted', 1/1, and KC quizzes)."""
@@ -223,6 +245,11 @@ class BrowserManager:
 
     def prompt_unsubmitted_labs(self) -> list[str]:
         """Displays ONLY unsubmitted labs and returns the user's chosen lab titles."""
+        if not _stdin_is_interactive():
+            raise CanvasLoginRequired(
+                'No --labs selector was given, and this run has no terminal to ask for one. '
+                'Re-run with --labs "<lab title or URL>".'
+            )
         page = self.ensure_canvas_authenticated()
         unsubmitted = self.list_unsubmitted_labs(page)
         if not unsubmitted:

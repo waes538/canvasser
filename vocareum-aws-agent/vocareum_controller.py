@@ -564,9 +564,17 @@ class VocareumController:
     def submit_lab(self, confirm_submit: bool = False) -> dict:
         """Clicks Submit in Vocareum, confirms any dialog, and polls for the resulting grade."""
         if confirm_submit:
-            ans = input("\nReady to submit lab in Vocareum. Proceed? [y/N]: ").strip().lower()
-            if ans not in ("y", "yes"):
-                return {"submitted": False, "passed": False}
+            # A run with no terminal would die on EOFError here, after the lab work is already done.
+            from browser_manager import _stdin_is_interactive
+
+            if not _stdin_is_interactive():
+                logger.warning(
+                    "--confirm-submit was requested but this run has no terminal to ask in; submitting without asking."
+                )
+            else:
+                ans = input("\nReady to submit lab in Vocareum. Proceed? [y/N]: ").strip().lower()
+                if ans not in ("y", "yes"):
+                    return {"submitted": False, "passed": False}
 
         self._dismiss_aws_modal()
         self.narrator.say("Submitting lab for grading", "Clicking Submit in Vocareum to run the rubric checks.")

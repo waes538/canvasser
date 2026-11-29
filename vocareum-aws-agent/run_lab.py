@@ -7,7 +7,8 @@ Usage example::
 
 Options (mirroring ``main.py``):
 
-* ``--labs``      – comma‑separated list of lab identifiers (required).
+* ``--labs``      – comma‑separated list of lab identifiers. Omit it to get a numbered
+                    list of unsubmitted Canvas labs and pick by number.
 * ``--dry-run``   – plan the tasks and exit without executing.
 * ``--skip-submit`` – execute the lab but do **not** submit for grading.
 * ``--confirm-submit`` – ask for confirmation before submitting.
@@ -33,7 +34,10 @@ from main import main as _main  # noqa: E402
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run one or many Vocareum AWS labs")
-    parser.add_argument("--labs", required=True, help="Lab name(s) or comma‑separated list")
+    parser.add_argument(
+        "--labs",
+        help="Lab name(s) or comma‑separated list. Omit to choose from a numbered list of unsubmitted labs.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Only plan, do not execute")
     parser.add_argument("--skip-submit", action="store_true", help="Do not submit the lab after execution")
     parser.add_argument(
@@ -49,13 +53,23 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    labs: list[str] = []
+    if args.labs is not None:
+        labs = [item.strip() for item in args.labs.split(",") if item.strip()]
+        # --labs was given but held nothing: a typo, not a request for the picker.
+        if not labs:
+            print("No lab identifiers given.", file=sys.stderr)
+            return 2
     # Propagate flags via environment variables expected by ``config.AgentConfig``.
     os.environ["HEADLESS"] = str(args.headless)
     os.environ["VOICE_ENABLED"] = str(args.narrate).lower()
     # ``main.py`` reads ``sys.argv``; we rebuild it to include the original args.
     sys.argv = [sys.argv[0]]
-    sys.argv.append("--labs")
-    sys.argv.append(args.labs)
+    if labs:
+        sys.argv.append("--labs")
+        # ``--labs`` uses nargs="+" in main.py, so each comma-separated lab becomes its own argument.
+        sys.argv.extend(labs)
+    # With no --labs, main.py lists the unsubmitted labs and asks for a number.
     if args.dry_run:
         sys.argv.append("--dry-run")
     if args.skip_submit:

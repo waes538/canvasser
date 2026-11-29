@@ -116,11 +116,161 @@ def parse_execution_plan(raw_text: str) -> ExecutionPlan:
     return ExecutionPlan.model_validate(extract_json_payload(raw_text))
 
 
+class LLMConfigurationError(RuntimeError):
+    """Raised when the configured LLM provider cannot be used (missing or invalid credentials)."""
+
+
+# provider -> (config attribute, human readable description of the credential)
+PROVIDER_CREDENTIALS: dict[str, tuple[str, str]] = {
+    "gemini": ("gemini_api_key", "a Gemini API key from https://aistudio.google.com/apikey (it starts with 'AIza')"),
+    "openai": ("openai_api_key", "an OpenAI API key (it starts with 'sk-')"),
+    "anthropic": ("anthropic_api_key", "an Anthropic API key (it starts with 'sk-ant-')"),
+}
+
+# OAuth access tokens and JWTs are not API keys; providers reject them as unauthenticated.
+NON_API_KEY_PREFIXES = ("ya29.", "eyJ")
+
+# Substrings that identify an authentication/authorization rejection rather than a transient fault.
+AUTH_ERROR_MARKERS = (
+    "401",
+    "403",
+    "unauthenticated",
+    "permission_denied",
+    "api key not valid",
+    "api_key_invalid",
+    "access_token_type_unsupported",
+    "invalid api key",
+    "incorrect api key",
+    "authenticationerror",
+)
+
+
+def credential_env_var(provider: str) -> Optional[str]:
+    spec = PROVIDER_CREDENTIALS.get(provider)
+    return spec[0].upper() if spec else None
+
+
+def validate_llm_credentials(config: AgentConfig) -> None:
+    """Fails fast with an actionable message when the provider credential is missing or is not an API key."""
+    spec = PROVIDER_CREDENTIALS.get(config.llm_provider)
+    if spec is None:
+        return
+    attr, human = spec
+    env_var = attr.upper()
+    key = str(getattr(config, attr, "") or "").strip()
+    if not key:
+        raise LLMConfigurationError(
+            f"{env_var} is empty, so LLM_PROVIDER={config.llm_provider} cannot plan any tasks. "
+            f"Add {human} to vocareum-aws-agent/.env, or set LLM_PROVIDER=ollama to plan with a local model."
+        )
+    if key.startswith(NON_API_KEY_PREFIXES):
+        raise LLMConfigurationError(
+            f"{env_var} looks like an OAuth access token, not an API key. {config.llm_provider} rejects it with "
+            f"'API key not valid' (ACCESS_TOKEN_TYPE_UNSUPPORTED). Replace it with {human}."
+        )
+
+
+def describe_llm_auth_error(exc: Exception, config: AgentConfig) -> Optional[str]:
+    """Returns an actionable message when the provider rejected our credentials, else None."""
+    text = f"{exc}".lower()
+    if not any(marker in text for marker in AUTH_ERROR_MARKERS):
+        return None
+    spec = PROVIDER_CREDENTIALS.get(config.llm_provider)
+    env_var = spec[0].upper() if spec else "the API key"
+    human = spec[1] if spec else "a valid API key"
+    return (
+        f"{config.llm_provider} rejected {env_var} while planning with model {config.llm_model}. "
+        f"Refresh it with {human} and re-run; nothing was changed in the AWS lab. Provider said: {exc}"
+    )
+
+
+def check_provider_reachable(config: AgentConfig, timeout: float = 5.0) -> None:
+    """Fails fast when a keyless local provider is not answering, before a lab is opened."""
+    if config.llm_provider != "ollama":
+        return
+    import httpx
+
+    base = config.ollama_base_url.rstrip("/")
+    try:
+        response = httpx.get(f"{base}/api/version", timeout=timeout)
+        response.raise_for_status()
+    except Exception as exc:
+        raise LLMConfigurationError(
+            f"OLLAMA_BASE_URL={base} is not answering, so LLM_PROVIDER=ollama cannot plan any tasks. "
+            f"Start the daemon with 'ollama serve' and pull {config.llm_model}, "
+            f"or switch to LLM_PROVIDER=gemini with a GEMINI_API_KEY. ({exc})"
+        ) from exc
+
+
+# Cheap read-only endpoint per provider that answers 200 only for a key the provider accepts.
+PROVIDER_AUTH_PROBES: dict[str, tuple[str, dict[str, str]]] = {
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/models", {}),
+    "openai": ("https://api.openai.com/v1/models", {}),
+    "anthropic": ("https://api.anthropic.com/v1/models", {"anthropic-version": "2023-06-01"}),
+}
+
+
+def check_provider_auth(config: AgentConfig, timeout: float = 10.0) -> None:
+    """Confirms the provider accepts the key before a sandbox is opened and billed.
+
+    Only a definitive rejection (HTTP 400/401/403) fails here. A network error or rate limit
+    is logged and allowed through, so a flaky moment cannot block a working credential.
+    """
+    provider = config.llm_provider
+    probe = PROVIDER_AUTH_PROBES.get(provider)
+    if probe is None:
+        return
+    import httpx
+
+    url, extra_headers = probe
+    attr, human = PROVIDER_CREDENTIALS[provider]
+    key = str(getattr(config, attr, "") or "").strip()
+    headers = dict(extra_headers)
+    params: dict[str, str] = {}
+    if provider == "gemini":
+        params["key"] = key
+    elif provider == "openai":
+        headers["Authorization"] = f"Bearer {key}"
+    elif provider == "anthropic":
+        headers["x-api-key"] = key
+
+    try:
+        response = httpx.get(url, headers=headers, params=params, timeout=timeout)
+    except Exception as exc:
+        logger.warning("Could not verify %s credentials (%s); planning will report it.", provider, exc)
+        return
+
+    if response.status_code in (400, 401, 403):
+        detail = (response.text or "").strip().replace("\n", " ")[:200]
+        raise LLMConfigurationError(
+            f"{attr.upper()} was rejected by {provider} (HTTP {response.status_code}: {detail}). "
+            f"Refresh it with {human} and re-run; no lab was opened."
+        )
+
+
 class LLMClient:
     def __init__(self, config: AgentConfig) -> None:
         self.config = config
 
+    def check_credentials(self) -> None:
+        """Raises LLMConfigurationError before a lab is opened if planning cannot authenticate or connect."""
+        validate_llm_credentials(self.config)
+        check_provider_reachable(self.config)
+        check_provider_auth(self.config)
+
     def generate_json(self, system_prompt: str, user_prompt: str, json_schema: Optional[dict[str, Any]] = None) -> str:
+        validate_llm_credentials(self.config)
+        try:
+            return self._generate_json(system_prompt, user_prompt, json_schema)
+        except LLMConfigurationError:
+            raise
+        except Exception as exc:
+            detail = describe_llm_auth_error(exc, self.config)
+            if detail:
+                raise LLMConfigurationError(detail) from exc
+            raise
+
+    def _generate_json(self, system_prompt: str, user_prompt: str, json_schema: Optional[dict[str, Any]] = None) -> str:
         provider = self.config.llm_provider
         if provider == "gemini":
             from google import genai
@@ -162,11 +312,20 @@ class LLMClient:
                     "format": (json_schema if json_schema is not None else "json"),
                     "stream": False,
                     "keep_alive": "15m",
-                    "options": {"num_ctx": 12288, "num_predict": 2048, "temperature": 0.1},
+                    # A full-lab plan runs well past 2048 tokens; truncating it yields invalid JSON,
+                    # which is the most common way a local model "errors out" mid-lab.
+                    "options": {"num_ctx": 12288, "num_predict": 4096, "temperature": 0.1},
                     "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 },
                 timeout=300.0,
             )
+            if resp.status_code == 404:
+                # Ollama answers 404 for an unknown model: a setup mistake, not a lab failure.
+                raise LLMConfigurationError(
+                    f"Ollama at {self.config.ollama_base_url} does not have the model "
+                    f"{self.config.llm_model!r}. Pull it with 'ollama pull {self.config.llm_model}', "
+                    "or set LLM_MODEL to a name printed by 'ollama list'."
+                )
             resp.raise_for_status()
             return resp.json()["message"]["content"]
         raise ValueError(f"Unsupported LLM_PROVIDER: {provider}")
@@ -194,12 +353,38 @@ class LabSolver:
         clean_md = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u200b-\u200f\ufeff]", "", instructions_md)[:9500]
         logger.info("Generating AWS execution plan via %s (%s, %d chars)...", self.config.llm_provider, self.config.llm_model, len(clean_md))
         self.narrator.say("Planning AWS tasks", f"Using {self.config.llm_model} to convert the Markdown guide into ordered CLI steps.")
+        prompt = f"Target AWS Region: {region}\n\nLab Instructions (Markdown):\n---\n{clean_md}\n---"
         raw_json = self.llm.generate_json(
             PLANNER_SYSTEM_PROMPT,
-            f"Target AWS Region: {region}\n\nLab Instructions (Markdown):\n---\n{clean_md}\n---",
+            prompt,
             json_schema=ExecutionPlan.model_json_schema(),
         )
-        plan = parse_execution_plan(raw_json)
+        try:
+            plan = parse_execution_plan(raw_json)
+        except Exception as exc:
+            # Small local models sometimes answer with prose or a truncated object. Ask once more
+            # for a compact plan before giving up on a lab that is already open.
+            logger.warning(
+                "Planner reply from %s (%s) was not a usable plan (%s); asking once for compact JSON.",
+                self.config.llm_provider,
+                self.config.llm_model,
+                exc,
+            )
+            retry_json = self.llm.generate_json(
+                PLANNER_SYSTEM_PROMPT,
+                f"{prompt}\n\nYour previous reply could not be parsed as an execution plan. "
+                f"Reply with exactly ONE JSON object matching the schema, at most 8 tasks, "
+                "no prose and no code fence.",
+                json_schema=ExecutionPlan.model_json_schema(),
+            )
+            try:
+                plan = parse_execution_plan(retry_json)
+            except Exception as retry_exc:
+                raise LLMConfigurationError(
+                    f"{self.config.llm_provider} ({self.config.llm_model}) did not return a usable execution plan: "
+                    f"{retry_exc}. The reply was not valid JSON or was cut off mid-object. "
+                    "Try a larger LLM_MODEL, or a model that follows JSON instructions more closely."
+                ) from retry_exc
         logger.info("Planned %d tasks for lab '%s'.", len(plan.tasks), plan.lab_title)
         self.narrator.say(f"Planned {len(plan.tasks)} tasks for {plan.lab_title}", plan.summary)
         return plan
@@ -226,9 +411,29 @@ class LabSolver:
         return (res.stdout or "").strip()
 
     @retry_on_transient(max_attempts=4, initial_delay=2.0, backoff=2.0)
-    def _run_boto3_call(self, call: Boto3Call, session: boto3.Session) -> Any:
+    def _run_boto3_call(self, call: Boto3Call, session: Optional[boto3.Session]) -> Any:
         logger.info("Executing boto3: %s.%s(%s)", call.service, call.method, call.kwargs)
+        if session is None:
+            raise RuntimeError("No boto3 session is available for this lab.")
         return getattr(session.client(call.service), call.method)(**call.kwargs)
+
+    @staticmethod
+    def _build_boto3_session(creds: AWSCredentials) -> Optional[boto3.Session]:
+        """Builds a boto3 session without letting a bad region/profile abort the rest of the lab."""
+        try:
+            return boto3.Session(
+                aws_access_key_id=creds.access_key_id,
+                aws_secret_access_key=creds.secret_access_key,
+                aws_session_token=creds.session_token,
+                region_name=creds.region,
+            )
+        except Exception as exc:
+            logger.error(
+                "Could not create a boto3 session for region %r (%s); continuing with AWS CLI tasks only.",
+                creds.region,
+                exc,
+            )
+            return None
 
     def _verify_task(self, task: LabTask, env: dict[str, str]) -> tuple[bool, str]:
         if not task.verification_command:
@@ -244,6 +449,17 @@ class LabSolver:
                 last_output = str(exc)
             time.sleep(5)
         return False, last_output[:500]
+
+    def _safe_ui_fallback(self, aws_page: Optional[Page], task: LabTask) -> tuple[bool, str]:
+        """Runs the console fallback without letting its own errors abort the remaining tasks."""
+        try:
+            return self._execute_console_ui_fallback(aws_page, task)
+        except LLMConfigurationError as exc:
+            logger.error("UI fallback for task %s cannot plan: %s", task.id, exc)
+            return False, f"ui_fallback_unavailable: {exc}"
+        except Exception as exc:
+            logger.warning("UI fallback for task %s raised: %s", task.id, exc)
+            return False, f"ui_fallback_error: {exc}"
 
     def _execute_console_ui_fallback(self, aws_page: Optional[Page], task: LabTask) -> tuple[bool, str]:
         if aws_page is None or aws_page.is_closed():
@@ -304,7 +520,11 @@ class LabSolver:
         completed = set(data.get(lab_key, []))
         completed.add(task_id)
         data[lab_key] = sorted(completed)
-        checkpoint_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        try:
+            checkpoint_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError as exc:
+            # A checkpoint is an optimization; losing it must never stop the run before Submit.
+            logger.warning("Could not write checkpoint %s: %s", checkpoint_file, exc)
 
     def execute_plan(
         self,
@@ -319,12 +539,7 @@ class LabSolver:
         completed_ids = self._load_checkpoints(checkpoint_file, lab_key or plan.lab_title)
         env = os.environ.copy()
         env.update(creds.to_env_dict())
-        session = boto3.Session(
-            aws_access_key_id=creds.access_key_id,
-            aws_secret_access_key=creds.secret_access_key,
-            aws_session_token=creds.session_token,
-            region_name=creds.region,
-        )
+        session = self._build_boto3_session(creds)
         results: list[dict[str, Any]] = []
         for task in plan.tasks:
             if task.id in completed_ids:
@@ -336,7 +551,7 @@ class LabSolver:
             status, details = "pending", ""
             try:
                 if task.execution_mode == "console_ui":
-                    ok, details = self._execute_console_ui_fallback(aws_console_page, task)
+                    ok, details = self._safe_ui_fallback(aws_console_page, task)
                     status = "passed" if ok else "failed"
                 else:
                     outputs = [self._run_aws_cli(cmd, env) for cmd in task.aws_cli_commands]
@@ -346,12 +561,12 @@ class LabSolver:
                     if verified:
                         status, details = "passed", (verify_out or "\n".join(outputs)[:500])
                     else:
-                        ok, fb = self._execute_console_ui_fallback(aws_console_page, task)
+                        ok, fb = self._safe_ui_fallback(aws_console_page, task)
                         status = "passed" if ok else "failed"
                         details = f"verify={verify_out}; ui_fallback={fb}"
             except Exception as exc:
                 logger.error("Task %s failed: %s", task.id, exc)
-                ok, fb = self._execute_console_ui_fallback(aws_console_page, task)
+                ok, fb = self._safe_ui_fallback(aws_console_page, task)
                 status = "passed" if ok else "failed"
                 details = f"api_error={exc}; ui_fallback={fb}"
             if status == "passed":

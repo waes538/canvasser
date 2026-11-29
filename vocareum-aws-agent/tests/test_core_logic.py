@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import json
+import logging
 import os
 import sys
 import tempfile
@@ -7,15 +12,122 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from config import AgentConfig  # noqa: E402
+import browser_manager as browser_manager_module  # noqa: E402
+import lab_solver as lab_solver_module  # noqa: E402
+import main as agent_main  # noqa: E402
+import run_lab as run_lab_launcher  # noqa: E402
+from config import AgentConfig, setup_logging  # noqa: E402
 from narrator import Narrator  # noqa: E402
-from vocareum_controller import html_to_clean_markdown, parse_aws_credentials, parse_grade_output  # noqa: E402
-from lab_solver import extract_json_payload, parse_execution_plan, retry_on_transient  # noqa: E402
+from vocareum_controller import (  # noqa: E402
+    AWSCredentials,
+    VocareumController,
+    html_to_clean_markdown,
+    parse_aws_credentials,
+    parse_grade_output,
+)
+from lab_solver import (  # noqa: E402
+    ExecutionPlan,
+    LabSolver,
+    LabTask,
+    LLMClient,
+    LLMConfigurationError,
+    extract_json_payload,
+    parse_execution_plan,
+    retry_on_transient,
+)
+
+
+CONFIG_ENV_KEYS = (
+    "LOGS_DIR",
+    "RESULTS_FILE",
+    "SCREENSHOTS_DIR",
+    "BROWSER_SESSION_DIR",
+    "LLM_PROVIDER",
+    "LLM_MODEL",
+    "OLLAMA_BASE_URL",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+)
+
+
+@contextlib.contextmanager
+def temp_agent_config(
+    provider: str = "gemini",
+    key: str = "AIzaSyTestKeyForUnitTests0123456789",
+    extra_env: dict | None = None,
+):
+    """Yields an AgentConfig whose logs/results/screenshots land in a throwaway directory."""
+    saved = {name: os.environ.get(name) for name in CONFIG_ENV_KEYS}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            env_file = workdir / ".env"
+            extra = "".join(f"{name}={value}\n" for name, value in (extra_env or {}).items())
+            env_file.write_text(
+                f"LLM_PROVIDER={provider}\nGEMINI_API_KEY={key}\nVOICE_ENABLED=false\n{extra}",
+                encoding="utf-8",
+            )
+            os.environ["LOGS_DIR"] = str(workdir / "logs")
+            os.environ["RESULTS_FILE"] = str(workdir / "results.json")
+            os.environ["SCREENSHOTS_DIR"] = str(workdir / "screenshots")
+            os.environ["BROWSER_SESSION_DIR"] = str(workdir / "browser_session")
+            for stale in ("LLM_MODEL", "OLLAMA_BASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+                os.environ.pop(stale, None)
+            yield AgentConfig.from_env(env_path=env_file, voice_enabled=False), workdir
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+class FakeConsolePage:
+    """Minimal Playwright page double for the AWS Console UI fallback."""
+
+    url = "https://us-west-2.console.aws.amazon.com/console/home"
+
+    def bring_to_front(self) -> None:
+        return None
+
+    def wait_for_load_state(self, *_args, **_kwargs) -> None:
+        return None
+
+    def wait_for_timeout(self, *_args, **_kwargs) -> None:
+        return None
+
+    def evaluate(self, *_args, **_kwargs) -> list:
+        return []
+
+    def is_closed(self) -> bool:
+        return False
+
+
+class FakePlanLLM:
+    """Returns a fixed plan, and drives the UI fallback without any network call."""
+
+    def __init__(self, plan: dict, passing_task_ids: set[str]) -> None:
+        self.plan = plan
+        self.passing_task_ids = passing_task_ids
+
+    def check_credentials(self) -> None:
+        return None
+
+    def generate_json(self, system_prompt: str, user_prompt: str, json_schema=None) -> str:
+        if "You drive Playwright" in system_prompt:
+            passing = any(f'"id": "{task_id}"' in user_prompt for task_id in self.passing_task_ids)
+            return json.dumps({"action": "done" if passing else "fail", "reason": "fake console step"})
+        return json.dumps(self.plan)
 
 
 class CoreLogicTests(unittest.TestCase):
@@ -148,6 +260,535 @@ class CoreLogicTests(unittest.TestCase):
         self.assertEqual(len(spoken), 2)
         self.assertIn("Creating security group. Why: RDS requires inbound MySQL port 3306 access", spoken[0])
         self.assertIn("Launching RDS instance. Why: The lab evaluates the migrated database state", spoken[1])
+
+    def test_missing_gemini_key_fails_before_any_network_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("GEMINI_API_KEY=\n", encoding="utf-8")
+            old_env = {k: os.environ.pop(k, None) for k in ("LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY")}
+            try:
+                cfg = AgentConfig.from_env(env_path=env_file, voice_enabled=False)
+                with self.assertRaises(LLMConfigurationError) as ctx:
+                    LLMClient(cfg).generate_json("system", "user")
+                self.assertIn("GEMINI_API_KEY", str(ctx.exception))
+                with self.assertRaises(LLMConfigurationError):
+                    LLMClient(cfg).check_credentials()
+            finally:
+                for k, v in old_env.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+    def test_oauth_access_token_is_rejected_as_a_gemini_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("GEMINI_API_KEY=ya29.a0AfH6SMBexample-access-token\n", encoding="utf-8")
+            old_env = {k: os.environ.pop(k, None) for k in ("LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY")}
+            try:
+                cfg = AgentConfig.from_env(env_path=env_file, voice_enabled=False)
+                with self.assertRaises(LLMConfigurationError) as ctx:
+                    LLMClient(cfg).check_credentials()
+                message = str(ctx.exception)
+                self.assertIn("OAuth access token", message)
+                self.assertIn("AIza", message)
+            finally:
+                for k, v in old_env.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+    def test_execute_plan_records_failure_instead_of_aborting_when_fallback_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("GEMINI_API_KEY=AIzaSyTestKeyForUnitTests0123456789\n", encoding="utf-8")
+            old_env = {k: os.environ.pop(k, None) for k in ("LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY", "VOICE_ENABLED")}
+            try:
+                cfg = AgentConfig.from_env(env_path=env_file, voice_enabled=False)
+                solver = LabSolver(cfg, llm_client=LLMClient(cfg), narrator=Narrator(enabled=False))
+
+                def broken_fallback(*_args, **_kwargs):
+                    raise RuntimeError("provider returned 401 UNAUTHENTICATED")
+
+                solver._execute_console_ui_fallback = broken_fallback  # type: ignore[method-assign]
+                plan = ExecutionPlan(
+                    lab_title="Monitoring Infrastructure",
+                    summary="Two UI tasks",
+                    tasks=[
+                        LabTask(id="task_1", title="Open CloudWatch", description="d", execution_mode="console_ui"),
+                        LabTask(id="task_2", title="Create alarm", description="d", execution_mode="console_ui"),
+                    ],
+                )
+                creds = AWSCredentials("ASIAFAKEEXAMPLEKEY", "fakeSecretExampleKeyForUnitTests", "", "us-east-1")
+                results = solver.execute_plan(plan, creds)
+
+                self.assertEqual([r["status"] for r in results], ["failed", "failed"])
+                self.assertIn("ui_fallback_error", results[0]["details"])
+            finally:
+                for k, v in old_env.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+    def test_execute_plan_survives_boto3_session_failure(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            solver = LabSolver(cfg, llm_client=LLMClient(cfg), narrator=Narrator(enabled=False))
+            solver._execute_console_ui_fallback = lambda _page, _task: (True, "done")  # type: ignore[method-assign]
+            plan = ExecutionPlan(
+                lab_title="Session failure",
+                summary="s",
+                tasks=[LabTask(id="task_1", title="t", description="d", execution_mode="console_ui")],
+            )
+            creds = AWSCredentials("ASIAFAKEEXAMPLEKEY", "fakeSecretExampleKeyForUnitTests", "", "not-a-real-region")
+            with mock.patch.object(lab_solver_module.boto3, "Session", side_effect=RuntimeError("bad region")):
+                results = solver.execute_plan(plan, creds)
+            self.assertEqual([r["status"] for r in results], ["passed"])
+
+    def test_execute_plan_survives_checkpoint_write_failure(self) -> None:
+        with temp_agent_config() as (cfg, workdir):
+            solver = LabSolver(cfg, llm_client=LLMClient(cfg), narrator=Narrator(enabled=False))
+            solver._execute_console_ui_fallback = lambda _page, _task: (True, "done")  # type: ignore[method-assign]
+            plan = ExecutionPlan(
+                lab_title="Checkpoint failure",
+                summary="s",
+                tasks=[LabTask(id="task_1", title="t", description="d", execution_mode="console_ui")],
+            )
+            blocker = workdir / "blocker"
+            blocker.write_text("not a directory", encoding="utf-8")
+            creds = AWSCredentials("ASIAFAKEEXAMPLEKEY", "fakeSecretExampleKeyForUnitTests", "", "us-east-1")
+            results = solver.execute_plan(plan, creds, checkpoint_file=blocker / "checkpoints.json", lab_key="lab")
+            self.assertEqual([r["status"] for r in results], ["passed"])
+
+    def test_process_vocareum_page_submits_even_when_a_task_fails(self) -> None:
+        plan = {
+            "lab_title": "Monitoring Infrastructure",
+            "summary": "two UI tasks",
+            "aws_region": "us-west-2",
+            "tasks": [
+                {"id": "task_1", "title": "Fail this one", "description": "d", "execution_mode": "console_ui"},
+                {"id": "task_2", "title": "Pass this one", "description": "d", "execution_mode": "console_ui"},
+            ],
+        }
+        submitted: list[bool] = []
+
+        class FakeVocareum:
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def is_lab_already_submitted(self):
+                return None
+
+            def start_lab(self) -> bool:
+                return True
+
+            def extract_instructions(self) -> str:
+                return "# Monitoring Infrastructure"
+
+            def extract_aws_credentials(self) -> AWSCredentials:
+                return AWSCredentials("ASIAFAKEEXAMPLEKEY", "fakeSecretExampleKeyForUnitTests", "", "us-west-2")
+
+            def open_aws_console(self):
+                return FakeConsolePage()
+
+            def submit_lab(self, confirm_submit: bool = False) -> dict:
+                submitted.append(True)
+                return {"submitted": True, "passed": True, "score": 1.0, "max_score": 1.0, "raw": "1/1"}
+
+        class FakeBrowser:
+            context = None
+            aws_console_page = None
+
+            def capture_screenshot(self, *_args):
+                return None
+
+            def close_lab_tabs(self) -> None:
+                pass
+
+        class FakeVocPage:
+            url = "https://labs.vocareum.com/main/main.php?asnid=5826401"
+
+            def is_closed(self) -> bool:
+                return False
+
+        args = argparse.Namespace(
+            dry_run=False, skip_submit=False, confirm_submit=False, inspect_dom=False, force_rerun=False
+        )
+        with temp_agent_config() as (cfg, _workdir):
+            logger = setup_logging(cfg.logs_dir)
+            fake_llm = FakePlanLLM(plan, passing_task_ids={"task_2"})
+            with mock.patch.object(agent_main, "VocareumController", FakeVocareum), mock.patch.object(
+                agent_main,
+                "LabSolver",
+                lambda config, narrator=None: LabSolver(config, llm_client=fake_llm, narrator=narrator),
+            ):
+                ok = agent_main.process_vocareum_page(
+                    FakeVocPage(),  # type: ignore[arg-type]
+                    "Monitoring Infrastructure",
+                    args,
+                    cfg,
+                    FakeBrowser(),  # type: ignore[arg-type]
+                    Narrator(enabled=False),
+                    logger,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(submitted, [True])
+            record = json.loads(cfg.results_file.read_text(encoding="utf-8"))[0]
+            self.assertEqual([task["status"] for task in record["tasks"]], ["failed", "passed"])
+            self.assertEqual(record["status"], "submitted")
+            self.assertTrue(record["submission"]["passed"])
+
+    def test_process_vocareum_page_records_failure_when_page_and_screenshot_break(self) -> None:
+        class BrokenVocareum:
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def is_lab_already_submitted(self):
+                return None
+
+            def start_lab(self) -> bool:
+                raise RuntimeError("Could not locate 'Start Lab' button in Vocareum frames.")
+
+        class BrokenBrowser:
+            context = None
+            aws_console_page = None
+
+            def capture_screenshot(self, *_args):
+                raise RuntimeError("Target page, context or browser has been closed")
+
+            def close_lab_tabs(self) -> None:
+                raise RuntimeError("context closed")
+
+        class ClosedPage:
+            @property
+            def url(self) -> str:
+                raise RuntimeError("Target page has been closed")
+
+            def is_closed(self) -> bool:
+                return True
+
+        args = argparse.Namespace(
+            dry_run=False, skip_submit=False, confirm_submit=False, inspect_dom=False, force_rerun=False
+        )
+        with temp_agent_config() as (cfg, _workdir):
+            logger = setup_logging(cfg.logs_dir)
+            with mock.patch.object(agent_main, "VocareumController", BrokenVocareum):
+                ok = agent_main.process_vocareum_page(
+                    ClosedPage(),  # type: ignore[arg-type]
+                    "Monitoring Infrastructure",
+                    args,
+                    cfg,
+                    BrokenBrowser(),  # type: ignore[arg-type]
+                    Narrator(enabled=False),
+                    logger,
+                )
+
+            self.assertFalse(ok)
+            record = json.loads(cfg.results_file.read_text(encoding="utf-8"))[0]
+            self.assertEqual(record["status"], "failed")
+            self.assertIn("Start Lab", record["error"])
+            self.assertEqual(record["vocareum_url"], "")
+
+    @staticmethod
+    def _capture_logger(stream: io.StringIO) -> logging.Logger:
+        logger = logging.getLogger("vocareum_agent.handoff_test")
+        logger.handlers.clear()
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        return logger
+
+    def test_handoff_command_fails_cleanly_without_an_llm_key(self) -> None:
+        stream = io.StringIO()
+        logger = self._capture_logger(stream)
+        with temp_agent_config(key="") as (cfg, workdir):
+            del cfg
+            argv = [
+                "run_lab.py",
+                "--labs",
+                "186-[JAWS]-Lab - Monitoring Infrastructure",
+                "--narrate",
+            ]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                agent_main, "setup_logging", lambda _logs_dir: logger
+            ), mock.patch.object(agent_main, "BrowserManager") as browser_cls:
+                exit_code = run_lab_launcher.main()
+
+            output = stream.getvalue()
+            self.assertEqual(exit_code, 2)
+            self.assertIn("Cannot plan lab tasks", output)
+            self.assertIn("GEMINI_API_KEY", output)
+            self.assertIn("AIza", output)
+            self.assertNotIn("Traceback", output)
+            self.assertNotIn("Invalid configuration", output)
+            browser_cls.assert_not_called()
+            self.assertFalse((workdir / "results.json").exists())
+
+    def test_handoff_command_reports_a_bad_numeric_setting_cleanly(self) -> None:
+        stream = io.StringIO()
+        logger = self._capture_logger(stream)
+        with temp_agent_config() as (_cfg, workdir):
+            # Set the bad value only after the fixture config exists; AgentConfig.from_env
+            # inside main() is the code under test here.
+            saved_rate = os.environ.get("VOICE_RATE")
+            os.environ["VOICE_RATE"] = "fast"
+            try:
+                argv = ["run_lab.py", "--labs", "186-[JAWS]"]
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                    agent_main, "setup_logging", lambda _logs_dir: logger
+                ), mock.patch.object(agent_main, "BrowserManager") as browser_cls, contextlib.redirect_stderr(stderr):
+                    exit_code = run_lab_launcher.main()
+            finally:
+                if saved_rate is None:
+                    os.environ.pop("VOICE_RATE", None)
+                else:
+                    os.environ["VOICE_RATE"] = saved_rate
+
+            self.assertEqual(exit_code, 2)
+            self.assertIn("VOICE_RATE", stderr.getvalue())
+            self.assertIn("Invalid configuration", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            browser_cls.assert_not_called()
+            self.assertFalse((workdir / "results.json").exists())
+
+    def test_ollama_missing_model_reports_pull_instructions(self) -> None:
+        with temp_agent_config(provider="ollama") as (cfg, _workdir):
+            response = mock.Mock(status_code=404, text='{"error": "model not found"}')
+            with mock.patch("httpx.post", return_value=response):
+                with self.assertRaises(LLMConfigurationError) as ctx:
+                    LLMClient(cfg).generate_json("system", "user")
+        message = str(ctx.exception)
+        self.assertIn("ollama pull", message)
+        self.assertIn(cfg.llm_model, message)
+
+    def test_planner_retries_once_when_the_reply_is_not_json(self) -> None:
+        plan_dict = {
+            "lab_title": "Lab",
+            "summary": "One task",
+            "aws_region": "us-east-1",
+            "tasks": [{"id": "t1", "title": "Create bucket", "description": "Make it."}],
+        }
+
+        class FlakyPlanLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_json(self, system_prompt, user_prompt, json_schema=None) -> str:
+                self.calls += 1
+                if self.calls == 1:
+                    return "Sure! Here is your plan: {\"lab_title\": \"Lab\""
+                return json.dumps(plan_dict)
+
+            def check_credentials(self) -> None:
+                return None
+
+        with temp_agent_config() as (cfg, _workdir):
+            fake = FlakyPlanLLM()
+            plan = LabSolver(cfg, llm_client=fake).plan_tasks("instructions", region="us-east-1")
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual([t.id for t in plan.tasks], ["t1"])
+
+    def test_planner_reports_a_clear_error_when_json_stays_unusable(self) -> None:
+        class BrokenPlanLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_json(self, system_prompt, user_prompt, json_schema=None) -> str:
+                self.calls += 1
+                return "no json here"
+
+            def check_credentials(self) -> None:
+                return None
+
+        with temp_agent_config() as (cfg, _workdir):
+            fake = BrokenPlanLLM()
+            with self.assertRaises(LLMConfigurationError) as ctx:
+                LabSolver(cfg, llm_client=fake).plan_tasks("instructions", region="us-east-1")
+        self.assertEqual(fake.calls, 2)
+        self.assertIn("did not return a usable execution plan", str(ctx.exception))
+
+    def test_ollama_provider_fails_fast_when_unreachable(self) -> None:
+        with temp_agent_config(
+            provider="ollama", extra_env={"OLLAMA_BASE_URL": "http://127.0.0.1:1"}
+        ) as (cfg, workdir):
+            with self.assertRaises(LLMConfigurationError) as ctx:
+                LLMClient(cfg).check_credentials()
+            message = str(ctx.exception)
+            self.assertIn("OLLAMA_BASE_URL", message)
+            self.assertIn("not answering", message)
+            self.assertFalse((workdir / "results.json").exists())
+
+    def test_headless_env_var_is_honored(self) -> None:
+        saved = os.environ.get("HEADLESS")
+        os.environ["HEADLESS"] = "true"
+        try:
+            with temp_agent_config() as (cfg, _workdir):
+                self.assertTrue(cfg.headless)
+        finally:
+            if saved is None:
+                os.environ.pop("HEADLESS", None)
+            else:
+                os.environ["HEADLESS"] = saved
+
+    def test_provider_auth_rejection_fails_before_any_browser_or_lab(self) -> None:
+        with temp_agent_config() as (cfg, workdir):
+            response = mock.Mock(
+                status_code=400,
+                text='{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key."}}',
+            )
+            with mock.patch("httpx.get", return_value=response) as probe:
+                with self.assertRaises(LLMConfigurationError) as ctx:
+                    LLMClient(cfg).check_credentials()
+
+            message = str(ctx.exception)
+            self.assertIn("GEMINI_API_KEY", message)
+            self.assertIn("HTTP 400", message)
+            self.assertIn("no lab was opened", message)
+            self.assertIn("generativelanguage.googleapis.com", probe.call_args[0][0])
+            self.assertFalse((workdir / "results.json").exists())
+
+    def test_provider_auth_network_error_does_not_block_a_working_key(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            with mock.patch("httpx.get", side_effect=RuntimeError("network unreachable")):
+                # A flaky network must not be mistaken for a rejected credential.
+                LLMClient(cfg).check_credentials()
+
+    def test_manual_login_gate_fails_cleanly_without_a_terminal(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            manager = browser_manager_module.BrowserManager(cfg)
+            page = mock.Mock()
+            page.url = "https://awsrestart.instructure.com/login/canvas"
+            with mock.patch.object(browser_manager_module, "_stdin_is_interactive", return_value=False):
+                with self.assertRaises(browser_manager_module.CanvasLoginRequired) as ctx:
+                    manager._request_manual_login(page)
+
+            message = str(ctx.exception)
+            self.assertIn("interactive SSO/MFA login", message)
+            self.assertIn("storage_state.json", message)
+            page.goto.assert_not_called()
+
+    def test_no_labs_and_no_terminal_fails_cleanly(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            manager = browser_manager_module.BrowserManager(cfg)
+            with mock.patch.object(browser_manager_module, "_stdin_is_interactive", return_value=False):
+                with self.assertRaises(browser_manager_module.CanvasLoginRequired) as ctx:
+                    manager.prompt_unsubmitted_labs()
+            self.assertIn("--labs", str(ctx.exception))
+
+    def test_submit_confirmation_without_a_terminal_does_not_crash(self) -> None:
+        """--confirm-submit must not hit EOFError after the lab work is already done."""
+        page = mock.Mock()
+        page.is_closed.return_value = False
+        page.frames = []
+        page.url = "https://labs.vocareum.com/main/main.php"
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(page, None, cfg)
+            with mock.patch.object(
+                browser_manager_module, "_stdin_is_interactive", return_value=False
+            ), mock.patch("builtins.input", side_effect=AssertionError("must not prompt")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    controller.submit_lab(confirm_submit=True)
+        # Reaching the real submit lookup (no frames in this double) proves stdin was never touched.
+        self.assertIn("Submit", str(ctx.exception))
+
+    def test_missing_aws_cli_is_reported_before_tasks_run(self) -> None:
+        stream = io.StringIO()
+        logger = self._capture_logger(stream)
+        with temp_agent_config() as (_cfg, _workdir):
+            fake_llm = mock.Mock()
+            fake_browser = mock.Mock()
+            fake_browser.return_value.start.side_effect = RuntimeError("Missing X server or $DISPLAY")
+            argv = ["run_lab.py", "--labs", "186-[JAWS]-Lab - Monitoring Infrastructure"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                agent_main, "setup_logging", lambda _logs_dir: logger
+            ), mock.patch.object(agent_main, "LLMClient", fake_llm), mock.patch.object(
+                agent_main, "BrowserManager", fake_browser
+            ), mock.patch.object(agent_main.shutil, "which", return_value=None):
+                run_lab_launcher.main()
+        output = stream.getvalue()
+        self.assertIn("AWS CLI", output)
+        self.assertIn("brew install awscli", output)
+
+    def test_main_reports_browser_launch_failure_cleanly(self) -> None:
+        stream = io.StringIO()
+        logger = self._capture_logger(stream)
+        with temp_agent_config() as (_cfg, workdir):
+            fake_llm = mock.Mock()
+            fake_browser = mock.Mock()
+            fake_browser.return_value.start.side_effect = RuntimeError("Missing X server or $DISPLAY")
+            argv = ["run_lab.py", "--labs", "186-[JAWS]-Lab - Monitoring Infrastructure"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                agent_main, "setup_logging", lambda _logs_dir: logger
+            ), mock.patch.object(agent_main, "LLMClient", fake_llm), mock.patch.object(
+                agent_main, "BrowserManager", fake_browser
+            ):
+                exit_code = run_lab_launcher.main()
+
+            output = stream.getvalue()
+            self.assertEqual(exit_code, 3)
+            self.assertIn("Could not launch the browser", output)
+            self.assertIn("Missing X server", output)
+            self.assertIn("No lab was opened", output)
+            self.assertNotIn("Traceback", output)
+            self.assertFalse((workdir / "results.json").exists())
+
+    def test_run_lab_rejects_an_empty_selector_cleanly(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", ["run_lab.py", "--labs", " , "]), contextlib.redirect_stderr(stderr):
+            exit_code = run_lab_launcher.main()
+        self.assertEqual(exit_code, 2)
+        self.assertIn("No lab identifiers given", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_run_lab_without_labs_reaches_the_numbered_picker(self) -> None:
+        """Omitting --labs must fall through to main.py's numbered list, not exit 2."""
+        saved = {k: os.environ.get(k) for k in ("HEADLESS", "VOICE_ENABLED")}
+        stderr = io.StringIO()
+        try:
+            with mock.patch.object(sys, "argv", ["run_lab.py"]), contextlib.redirect_stderr(stderr), mock.patch.object(
+                run_lab_launcher, "_main", return_value=0
+            ) as delegated:
+                exit_code = run_lab_launcher.main()
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertEqual(exit_code, 0)
+        delegated.assert_called_once()
+        self.assertNotIn("No lab identifiers given", stderr.getvalue())
+        self.assertNotIn("--labs", sys.argv)
+
+    def test_numbered_picker_maps_numbers_to_lab_titles(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            manager = browser_manager_module.BrowserManager(cfg)
+            listed = [
+                {"domIdx": 1, "title": "186-[JAWS]-Lab - Monitoring Infrastructure", "href": "a"},
+                {"domIdx": 2, "title": "187-[JAWS]-Lab - Cost Explorer", "href": "b"},
+            ]
+            with mock.patch.object(manager, "ensure_canvas_authenticated", return_value=mock.Mock()), mock.patch.object(
+                manager, "list_unsubmitted_labs", return_value=listed
+            ), mock.patch.object(browser_manager_module, "_stdin_is_interactive", return_value=True), mock.patch(
+                "builtins.input", return_value="2, 187-[JAWS]-Lab - Cost Explorer"
+            ):
+                chosen = manager.prompt_unsubmitted_labs()
+        self.assertEqual(
+            chosen,
+            ["187-[JAWS]-Lab - Cost Explorer", "187-[JAWS]-Lab - Cost Explorer"],
+        )
+
+    def test_numbered_picker_rejects_an_out_of_range_number(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            manager = browser_manager_module.BrowserManager(cfg)
+            listed = [{"domIdx": 1, "title": "186-[JAWS]-Lab - Monitoring Infrastructure", "href": "a"}]
+            with mock.patch.object(manager, "ensure_canvas_authenticated", return_value=mock.Mock()), mock.patch.object(
+                manager, "list_unsubmitted_labs", return_value=listed
+            ), mock.patch.object(browser_manager_module, "_stdin_is_interactive", return_value=True), mock.patch(
+                "builtins.input", return_value="9"
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    manager.prompt_unsubmitted_labs()
+        self.assertIn("Invalid selection number", str(ctx.exception))
 
     def test_narrator_graceful_fallback_when_audio_errors(self) -> None:
         def broken_speaker(_: str) -> None:

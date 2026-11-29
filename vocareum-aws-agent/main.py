@@ -4,15 +4,17 @@ import argparse
 import json
 import logging
 import os
+import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from playwright.sync_api import Page
 
-from browser_manager import BrowserManager
+from browser_manager import BrowserManager, CanvasLoginRequired
 from config import AgentConfig, setup_logging
-from lab_solver import LabSolver
+from lab_solver import LLMClient, LLMConfigurationError, LabSolver
 from narrator import Narrator
 from vocareum_controller import AWSCredentials, VocareumController
 
@@ -63,6 +65,30 @@ def clear_aws_env() -> None:
         os.environ.pop(key, None)
 
 
+def safe_page_url(page: Any) -> str:
+    """Reads a page URL without letting a closed or crashed page hide the run record."""
+    try:
+        return str(page.url) if page is not None else ""
+    except Exception:
+        return ""
+
+
+def record_result(results_file: Path, record: dict[str, Any], logger: logging.Logger) -> None:
+    """Appends the run record, logging instead of aborting when the results file cannot be written."""
+    try:
+        append_result(results_file, record)
+    except OSError as exc:
+        logger.error("Could not write %s: %s", results_file, exc)
+
+
+def safe_close_lab_tabs(browser: BrowserManager, logger: logging.Logger) -> None:
+    """Tab cleanup must never turn a finished run into a failed one."""
+    try:
+        browser.close_lab_tabs()
+    except Exception as exc:
+        logger.warning("Could not close lab tabs: %s", exc)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Autonomous Canvas LMS + Vocareum AWS Lab Agent")
     parser.add_argument("--labs", nargs="+", help="Ordered list of Canvas lab title prefixes/substrings or URLs.")
@@ -93,7 +119,7 @@ def process_vocareum_page(
     run_record: dict[str, Any] = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "target": label,
-        "vocareum_url": voc_page.url,
+        "vocareum_url": safe_page_url(voc_page),
         "dry_run": args.dry_run,
         "status": "started",
     }
@@ -106,7 +132,7 @@ def process_vocareum_page(
         existing_grade = vocareum.is_lab_already_submitted()
         if existing_grade and not args.force_rerun and not args.dry_run:
             logger.info("Skipping '%s' — already graded (%s/%s).", label, existing_grade.get("score"), existing_grade.get("max_score"))
-            browser.close_lab_tabs()
+            safe_close_lab_tabs(browser, logger)
             return True
 
         has_aws_sandbox = vocareum.start_lab()
@@ -118,7 +144,7 @@ def process_vocareum_page(
             print("\n" + solver.format_dry_run_plan(plan))
             run_record["status"] = "dry_run_completed"
             run_record["clanned_tasks"] = [t.model_dump() for t in plan.tasks]
-            append_result(config.results_file, run_record)
+            record_result(config.results_file, run_record, logger)
             return True
 
         creds: AWSCredentials | None = None
@@ -144,21 +170,24 @@ def process_vocareum_page(
 
         if args.skip_submit or not has_aws_sandbox:
             run_record["status"] = "completed_without_submit"
-            append_result(config.results_file, run_record)
+            record_result(config.results_file, run_record, logger)
             return True
 
         grade_result = vocareum.submit_lab(confirm_submit=args.confirm_submit)
         run_record["submission"] = grade_result
         run_record["status"] = "submitted" if grade_result.get("submitted") else "submit_aborted"
-        append_result(config.results_file, run_record)
-        browser.close_lab_tabs()
+        record_result(config.results_file, run_record, logger)
+        safe_close_lab_tabs(browser, logger)
         return True
     except Exception as exc:
         logger.exception("Lab '%s' failed: %s", label, exc)
-        browser.capture_screenshot(voc_page, f"failure_{label}")
+        try:
+            browser.capture_screenshot(voc_page, f"failure_{label}")
+        except Exception as shot_exc:
+            logger.warning("Could not capture failure screenshot: %s", shot_exc)
         run_record["status"] = "failed"
         run_record["error"] = str(exc)
-        append_result(config.results_file, run_record)
+        record_result(config.results_file, run_record, logger)
         return False
     finally:
         clear_aws_env()
@@ -166,8 +195,29 @@ def process_vocareum_page(
 
 def main() -> int:
     args = parse_args()
-    config = AgentConfig.from_env(env_path=args.env_file, headless=args.headless, voice_enabled=args.narrate)
+    try:
+        config = AgentConfig.from_env(env_path=args.env_file, headless=args.headless, voice_enabled=args.narrate)
+    except ValueError as exc:
+        # Logging is not configured yet, so report the bad setting instead of a traceback.
+        print(f"Invalid configuration: {exc}", file=sys.stderr)
+        return 2
     logger = setup_logging(config.logs_dir)
+
+    if not args.inspect_dom and not args.dry_run and shutil.which("aws") is None:
+        # aws_cli is the planner's preferred mode: without the CLI almost every task fails and the
+        # lab still gets submitted, scoring near zero with no obvious cause.
+        logger.warning(
+            "The AWS CLI ('aws') is not on PATH. aws_cli tasks will fail and the lab would be submitted "
+            "with little or no credit. Install it (macOS: 'brew install awscli') and re-run."
+        )
+
+    # Planning runs on every lab, so reject a missing or non-API key before a sandbox is opened and billed.
+    if not args.inspect_dom:
+        try:
+            LLMClient(config).check_credentials()
+        except LLMConfigurationError as exc:
+            logger.error("Cannot plan lab tasks: %s", exc)
+            return 2
 
     requested_labs: list[str] = list(args.labs or [])
     if args.lab_url:
@@ -177,9 +227,25 @@ def main() -> int:
 
     failures = 0
     with Narrator(enabled=config.voice_enabled, rate=config.voice_rate, voice=config.voice_name) as narrator:
-        with BrowserManager(config, narrator=narrator) as browser:
+        browser = BrowserManager(config, narrator=narrator)
+        try:
+            browser.start()
+        except Exception as exc:
+            # Starting the browser is environment setup, not a lab attempt: report it, do not traceback.
+            logger.error("Could not launch the browser: %s", exc)
+            logger.error(
+                "This machine needs a display, HEADLESS=true, or the Chromium build "
+                "('python -m playwright install chromium'). No lab was opened."
+            )
+            return 3
+
+        with browser:
             if not requested_labs:
-                requested_labs = browser.prompt_unsubmitted_labs()
+                try:
+                    requested_labs = browser.prompt_unsubmitted_labs()
+                except CanvasLoginRequired as exc:
+                    logger.error("%s", exc)
+                    return 3
                 if not requested_labs: 
                     return 0
 
@@ -199,6 +265,11 @@ def main() -> int:
                         failures += 1
                         if args.stop_on_error:
                             break
+                except CanvasLoginRequired as exc:
+                    # No terminal for SSO/MFA: every remaining lab needs the same login, so stop cleanly.
+                    failures += 1
+                    logger.error("Cannot open lab '%s': %s", target, exc)
+                    break
                 except Exception as exc:
                     failures += 1
                     logger.exception("Could not open queued lab '%s': %s", target, exc)
