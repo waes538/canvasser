@@ -50,7 +50,7 @@ def is_lab_completed_in_results(results_file: Path, label: str) -> bool:
             if entry.get("status") != "submitted":
                 continue
             sub = entry.get("submission") or {}
-            if sub.get("passed") is not True:
+            if sub.get("passed") is not True and sub.get("already_submitted") is not True:
                 continue
             recorded = str(entry.get("target") or entry.get("lab_name") or "").strip().lower()
             if recorded and (target_norm in recorded or recorded in target_norm):
@@ -137,7 +137,12 @@ def process_vocareum_page(
 
         existing_grade = vocareum.is_lab_already_submitted()
         if existing_grade and not args.force_rerun and not args.dry_run:
-            logger.info("Skipping '%s' — already graded (%s/%s).", label, existing_grade.get("score"), existing_grade.get("max_score"))
+            score, max_score = existing_grade.get("score"), existing_grade.get("max_score")
+            logger.info(
+                "Skipping '%s' — already %s.",
+                label,
+                f"graded ({score}/{max_score})" if score is not None else "submitted earlier",
+            )
             # Remember the grade here, so the picker stops offering this lab on later runs even
             # when Canvas never marked the item submitted.
             run_record["status"] = "submitted"

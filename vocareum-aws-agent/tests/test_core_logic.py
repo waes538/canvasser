@@ -1003,6 +1003,33 @@ class CoreLogicTests(unittest.TestCase):
             with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
                 self.assertFalse(controller._click_aws_cli_show())
 
+    def test_submission_count_marks_a_lab_as_submitted(self) -> None:
+        """A completed lab can show a submission count with no score fraction anywhere."""
+        frame = FakeFrameBySelector(
+            {
+                "body": [
+                    FakeItem(
+                        text="Submission count: 1 Total allowed: 20 Due date: None Total points: 100"
+                    )
+                ]
+            }
+        )
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                state = controller.is_lab_already_submitted()
+        self.assertIsNotNone(state)
+        self.assertTrue(state["already_submitted"])
+
+    def test_none_submission_count_is_not_treated_as_submitted(self) -> None:
+        frame = FakeFrameBySelector(
+            {"body": [FakeItem(text="Submission count: None Total allowed: 20 Due date: None")]}
+        )
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                self.assertIsNone(controller.is_lab_already_submitted())
+
     def test_picker_hides_labs_a_run_already_graded(self) -> None:
         """Canvas does not always mark an LTI item submitted, so our own history decides."""
         items = [

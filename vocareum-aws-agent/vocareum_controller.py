@@ -85,6 +85,16 @@ def parse_aws_credentials(text: str, default_region: str = "us-east-1") -> AWSCr
     )
 
 
+# Vocareum's Details popover reports 'Submission count: 1 / Total allowed: 20' once a lab has
+# been submitted, even when no score fraction is on screen.
+SUBMISSION_COUNT_PATTERN = re.compile(r"submission\s*count\s*[:=\-]?\s*(\d+)", re.I)
+
+STATE_LINE_PATTERN = re.compile(
+    r"submi|score|grade|attempt|total|complete|status|report|started|ready|points",
+    re.I,
+)
+
+
 def parse_grade_output(text: str) -> Optional[dict]:
     """Parses score fractions like '1/1' or '100/100' and returns float scores with pass status."""
     match = re.search(r"\b(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\b", text or "")
@@ -158,10 +168,22 @@ class VocareumController:
         return voc_frames + other_frames
 
     def inspect_dom(self) -> None:
-        """Logs all open tabs, frames, and visible interactive controls for diagnostics."""
+        """Logs open tabs, frames, completion state lines, and visible controls for diagnostics."""
         frames = self._candidate_frames()
         logger.info("Inspecting %d frames across %d open tab(s)", len(frames), len(self._all_pages()))
+        self._dump_canvas_module_rows()
         for idx, frame in enumerate(frames):
+            # The lines that reveal whether the lab was already submitted, started, or graded.
+            try:
+                body = frame.locator("body").inner_text(timeout=2500)
+                state = [
+                    " ".join(line.split())[:150]
+                    for line in body.splitlines()
+                    if line.strip() and STATE_LINE_PATTERN.search(line)
+                ][:25]
+                logger.info("Frame [%d] state url=%s | lines=%s", idx, frame.url, state)
+            except Exception as exc:
+                logger.info("Frame [%d] state url=%s | error=%s", idx, frame.url, exc)
             try:
                 controls = frame.locator(
                     "button, a, [role='button'], div.btn, input[type='button'], input[type='submit']"
@@ -170,6 +192,35 @@ class VocareumController:
                 logger.info("Frame [%d] name=%s url=%s | controls=%s", idx, frame.name, frame.url, cleaned[:35])
             except Exception as exc:
                 logger.info("Frame [%d] name=%s url=%s | error=%s", idx, frame.name, frame.url, exc)
+
+    def _dump_canvas_module_rows(self) -> None:
+        """Logs how Canvas marks each module item, which is what the lab picker filters on."""
+        script = """() => Array.from(document.querySelectorAll('.context_module_item')).map(row => {
+            const link = row.querySelector('a.ig-title');
+            return {
+                title: link ? (link.innerText || '').trim() : '',
+                cls: row.className || '',
+                text: (row.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
+                aria: Array.from(row.querySelectorAll('[aria-label], [title], i'))
+                    .map(el => (el.getAttribute('aria-label') || '') + '|' + (el.className || ''))
+                    .join(' ; ').slice(0, 300),
+            };
+        })"""
+        for page in self._all_pages():
+            if "instructure.com" not in (page.url or "").lower():
+                continue
+            try:
+                rows = page.evaluate(script)
+            except Exception as exc:
+                logger.info("Canvas module dump failed on %s: %s", page.url, exc)
+                continue
+            for row in rows or []:
+                if not row.get("title"):
+                    continue
+                logger.info(
+                    "Canvas row | %s | cls=%s | text=%s | aria=%s",
+                    row["title"], row["cls"], row["text"], row["aria"],
+                )
 
     def is_lab_already_submitted(self) -> Optional[dict]:
         """Checks if Vocareum already displays a passing grade (e.g. 1/1 or 100/100) for this assignment."""
@@ -181,6 +232,20 @@ class VocareumController:
                         parsed = parse_grade_output(line)
                         if parsed and parsed["passed"]:
                             return parsed
+                count_match = SUBMISSION_COUNT_PATTERN.search(body_text)
+                if count_match and int(count_match.group(1)) > 0:
+                    # Submitted at least once, but no passing fraction to read: still done.
+                    logger.info(
+                        "Vocareum reports %s submission(s) for this lab; treating it as submitted.",
+                        count_match.group(1),
+                    )
+                    return {
+                        "score": None,
+                        "max_score": None,
+                        "passed": None,
+                        "already_submitted": True,
+                        "raw": count_match.group(0),
+                    }
             except Exception:
                 continue
         return None

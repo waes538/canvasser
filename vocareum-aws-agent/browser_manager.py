@@ -42,7 +42,8 @@ def graded_lab_titles(results_file: Path) -> list[str]:
     for entry in loaded:
         if not isinstance(entry, dict) or entry.get("status") != "submitted":
             continue
-        if (entry.get("submission") or {}).get("passed") is not True:
+        submission = entry.get("submission") or {}
+        if submission.get("passed") is not True and submission.get("already_submitted") is not True:
             continue
         label = str(entry.get("target") or entry.get("lab_name") or "").strip()
         if label:
