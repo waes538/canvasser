@@ -31,13 +31,28 @@ sudo -E ./.venv/bin/python -m playwright install-deps chromium
 
 The lab coach plans in the browser. Load sample lab builds three tasks from Markdown. It does not open Canvas, call AWS, or submit a grade.
 
-Canvas launch, Vocareum, AWS execution, and submit stay on the Python CLI. Tests: `.venv/bin/python -m unittest discover -s vocareum-aws-agent`. Nine tests pass without a network login. `run_lab.py --help` is the CLI smoke check. Do not point the CLI at Canvas unless the user asks to run their own lab.
+Canvas launch, Vocareum, AWS execution, and submit stay on the Python CLI. Tests: `.venv/bin/python -m unittest discover -s vocareum-aws-agent` (71 tests, no network or login) and `.venv/bin/python vocareum-aws-agent/tests/submit_path_harness.py` (a failed task still reaches submit). `run_lab.py --help` is the CLI smoke check. Do not point the CLI at Canvas unless the user asks to run their own lab.
+
+Useful CLI flags, all forwarded by `run_lab.py`: `--labs`, `--dry-run`, `--skip-submit`, `--confirm-submit`, `--headless`, `--force-rerun`, `--inspect-dom`, `--reset-session`, `--narrate` / `--no-narrate` (narration is on by default).
 
 ## Secrets
 
-- `browser_session/` is tracked and contains Chrome cookies and login data. Do not read, copy, or reuse those cookies. Do not commit a new profile.
-- Live planning in the Python agent needs `GEMINI_API_KEY`. The recorded Monitoring Infrastructure run failed with Gemini `401 UNAUTHENTICATED`.
-- Canvas access is the user's browser session, not an env var. Two recorded dry runs missed the Canvas "Load in a new window" control. Two missed Vocareum "Start Lab".
+- `browser_session/` holds Chrome cookies and login data. It is **untracked and gitignored at the repository root** — it used to be tracked (1,196 files), which left the tree permanently dirty and blocked `git pull --rebase`. Never commit a profile, never read its cookies.
+- Planning defaults to local Ollama (`LLM_PROVIDER=ollama`, `qwen2.5-coder:7b`); no cloud key is needed and a stray `GEMINI_API_KEY` no longer selects Gemini. The recorded Monitoring Infrastructure run failed with Gemini `401 UNAUTHENTICATED`, which is why the default moved local-first.
+- Canvas access is the user's browser session, not an env var. `--reset-session` deletes the profile so Canvas and AWS ask for a sign-in again.
+
+## Vocareum UI facts
+
+These cost real runs to learn; treat them as the map.
+
+- **Two builds.** One toolbar has `Details ▾` (popover with submission counts and an `AWS: [Show]` row that opens a Credentials modal); another has `AWS Details` (drawer with `AWS CLI: [Show]`, `SSH key`, `LabRegion`). Identify a panel by whether it offers an AWS-labelled `Show`, never by its name.
+- The drawer's **SSH key Show** is the trap: it reveals a private key and leaves the credentials block empty. Match a Show whose row mentions aws and not ssh key, and accept both `AWS:` and `AWS CLI:` labels.
+- Keys may render into `textarea`/`pre`, so body text can be empty while the keys are on screen. Read input values and frame HTML.
+- Readiness: `Lab status: ready` vs `Lab status: in creation` in the Start Lab modal beats the clock; `--:--` and `00:00` mean not ready.
+- **Submit does not end the lab.** End Lab (plus its confirm dialog) releases the sandbox and the account slot. Wait for the grade, then End Lab, then wait again before returning or starting the next lab; the toolbar drops clicks while it is busy. `Total allowed: 20` means Start Lab stays visible even for a finished lab, so its presence proves nothing.
+- Completion: Canvas often never marks the LTI item submitted. Accept any full-marks fraction, `submitted`, `graded`, and Vocareum's `Submission count: N` — which lives behind the Details control, not in the body. Record a lab found already graded so the picker stops offering it.
+- `You must first log out before logging into a different AWS account` is a stale AWS session in the reused profile, not a broken lab. Expire `.aws.amazon.com` / `signin.aws.amazon.com` / `.amazonaws.com` cookies (keep `.instructure.com`), and retry once after following the logout link.
+- A credential failure writes `logs/debug_credentials_<ts>/` (frame HTML plus a control inventory); `--inspect-dom` logs each frame's state lines and each Canvas module row's class, text and aria labels.
 
 ## Verify
 
