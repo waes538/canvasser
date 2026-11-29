@@ -357,7 +357,12 @@ class VocareumController:
                 has_toolbar = "end lab" in lowered or "start lab" in lowered or "details" in lowered
                 if not has_toolbar:
                     continue
+                # The Start Lab modal states the provisioning state outright.
+                if "lab status: ready" in lowered or "lab status:ready" in lowered:
+                    return True
                 if "--:--" in body_text:
+                    continue
+                if "in creation" in lowered or "creating" in lowered:
                     continue
                 seconds = self._sandbox_timer_seconds(body_text)
                 # Sandboxes routinely take minutes to provision; a 00:00 countdown means the
@@ -466,7 +471,7 @@ class VocareumController:
         self.narrator.say("Extracting temporary AWS credentials", "Opening Vocareum Details to retrieve session keys.")
 
         self._open_credentials_panel()
-        if not self._click_aws_cli_show():
+        if not self._click_aws_show():
             self._reveal_aws_keys()
         return self._collect_until_credentials()
 
@@ -527,6 +532,10 @@ class VocareumController:
                             self._click_resilient(modal_show, page=frame.page)
                             clicked_modal_show = True
                             frame.page.wait_for_timeout(600)
+
+                    # Keys pending: the popover may need its AWS Show, and the Credentials
+                    # modal that follows needs its own AWS CLI Show.
+                    self._click_aws_show()
 
                     label = (frame.url or "?(detached)")[:110]
                     if label not in inspected:
@@ -635,6 +644,9 @@ class VocareumController:
             return True
         if "aws cli" in text or "cloud access" in text:
             return True
+        # The Details popover exposes an AWS row rather than a named AWS panel.
+        if self._has_aws_show(frame):
+            return True
         try:
             modal = frame.locator("#modal-table-report-aws")
             if modal.count() > 0 and modal.first.is_visible():
@@ -658,6 +670,44 @@ class VocareumController:
                 continue
         frame.page.wait_for_timeout(300)
 
+    # Both Vocareum builds label the key row differently: the Details popover calls it 'AWS:',
+    # the AWS Details drawer and the Credentials modal call it 'AWS CLI:'. The drawer also has a
+    # 'Show' for the SSH key, which reveals nothing useful and must not be clicked.
+    AWS_SHOW_SCRIPT = """() => {
+        const nodes = Array.from(document.querySelectorAll('button, a, div.btn, [role=\"button\"], input[type=\"button\"]'));
+        let best = null;
+        for (const el of nodes) {
+            const label = (el.innerText || el.value || '').trim();
+            if (!/^show$/i.test(label)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            let node = el, depth = 0, score = -1;
+            for (let i = 0; i < 5 && node; i++, node = node.parentElement, depth++) {
+                const text = (node.innerText || '').toLowerCase();
+                if (/\\baws\\b/.test(text) && !/ssh\\s*key/.test(text)) { score = depth; break; }
+            }
+            if (score >= 0 && (best === null || score < best.score)) {
+                best = { score, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }
+        }
+        return best ? { x: best.x, y: best.y } : null;
+    }"""
+
+    def _aws_show_coords(self, frame):
+        """Coordinates of the AWS key row's Show button in this frame, or None."""
+        try:
+            return frame.evaluate(self.AWS_SHOW_SCRIPT)
+        except Exception:
+            return None
+
+    def _has_aws_show(self, frame) -> bool:
+        """True when this frame offers a control that reveals the AWS keys."""
+        return self._aws_show_coords(frame) is not None
+
+    def _click_aws_show(self) -> bool:
+        """Clicks whichever Show button belongs to the AWS key row."""
+        return self._click_aws_cli_show()
+
     def _click_aws_cli_show(self) -> bool:
         """Clicks the 'Show' button in the AWS CLI row of the AWS Details drawer.
 
@@ -675,7 +725,7 @@ class VocareumController:
                 let node = el, depth = 0, score = -1;
                 for (let i = 0; i < 5 && node; i++, node = node.parentElement, depth++) {
                     const text = (node.innerText || '').toLowerCase();
-                    if (/aws\s*cli/.test(text) && !/ssh\s*key/.test(text)) { score = depth; break; }
+                    if (/\baws\b/.test(text) && !/ssh\s*key/.test(text)) { score = depth; break; }
                 }
                 if (score >= 0 && (best === null || score < best.score)) {
                     best = { score, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };

@@ -839,6 +839,26 @@ class CoreLogicTests(unittest.TestCase):
             with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
                 self.assertFalse(controller._is_aws_sandbox_ready())
 
+    def test_sandbox_reports_ready_from_the_start_lab_status_line(self) -> None:
+        frame = FakeFrameBySelector(
+            {"body": [FakeItem(text="Start Lab Region: us-west-2 Remaining session time: 00:59:59 Lab status: ready")]}
+        )
+        frame.url = "https://labs.vocareum.com/main/main.php?m=clabide"
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                self.assertTrue(controller._is_aws_sandbox_ready())
+
+    def test_sandbox_is_not_ready_while_it_is_in_creation(self) -> None:
+        frame = FakeFrameBySelector(
+            {"body": [FakeItem(text="Start Lab Remaining session time: 00:59:59 Lab status: in creation")]}
+        )
+        frame.url = "https://labs.vocareum.com/main/main.php?m=clabide"
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                self.assertFalse(controller._is_aws_sandbox_ready())
+
     def test_sandbox_is_ready_once_the_countdown_runs(self) -> None:
         frame = FakeFrameBySelector(
             {"body": [FakeItem(text="AWS 01:59:32 End Lab AWS Details Submit")]}
