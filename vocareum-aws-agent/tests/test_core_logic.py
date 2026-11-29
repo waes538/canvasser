@@ -949,6 +949,22 @@ class CoreLogicTests(unittest.TestCase):
             with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
                 self.assertFalse(controller._click_aws_cli_show())
 
+    def test_visible_credentials_are_used_without_clicking(self) -> None:
+        """A panel a human already opened must be read, not re-clicked shut."""
+        block = (
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE "
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY "
+            "AWS_DEFAULT_REGION=us-west-2"
+        )
+        frame = FakeFrameBySelector({"body": [FakeItem(text=block)]})
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                creds = controller._read_visible_credentials()
+        self.assertIsNotNone(creds)
+        self.assertEqual(creds.access_key_id, "AKIAIOSFODNN7EXAMPLE")
+        self.assertEqual(creds.region, "us-west-2")
+
     def test_credentials_are_read_from_a_textarea_value(self) -> None:
         """A credentials panel in a textarea must not look empty: inner_text() returns ''."""
         block = (

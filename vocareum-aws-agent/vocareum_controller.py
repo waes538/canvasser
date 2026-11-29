@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -470,10 +471,32 @@ class VocareumController:
         """Opens Details -> AWS -> Show in Vocareum and parses temporary AWS CLI credentials."""
         self.narrator.say("Extracting temporary AWS credentials", "Opening Vocareum Details to retrieve session keys.")
 
+        # If the keys are already on screen - someone opened the panel by hand, or a previous
+        # attempt left it open - use them instead of clicking around and closing the panel.
+        existing = self._read_visible_credentials()
+        if existing is not None:
+            logger.info("Using AWS credentials already visible on the page (region=%s).", existing.region)
+            return existing
+
         self._open_credentials_panel()
         if not self._click_aws_show():
             self._reveal_aws_keys()
         return self._collect_until_credentials()
+
+    def _read_visible_credentials(self) -> Optional[AWSCredentials]:
+        """Parses the key block if it is already rendered in any frame."""
+        for frame in self._candidate_frames():
+            try:
+                text = self._credential_text_from_frame(frame)
+            except Exception:
+                continue
+            if not any(marker in text for marker in self.CREDENTIAL_MARKERS):
+                continue
+            try:
+                return parse_aws_credentials(text, default_region=self.config.aws_default_region)
+            except Exception:
+                continue
+        return None
 
     def _reveal_aws_keys(self) -> None:
         """Older builds: a direct '#showawsbtn' in the Details table, or an 'AWS' dropdown item."""
@@ -554,7 +577,10 @@ class VocareumController:
             self._dismiss_aws_modal()
             return raw
 
+        bundle = self._dump_credentials_debug()
         where = ", ".join(inspected[:4]) if inspected else "no inspectable frames"
+        if bundle:
+            where += f"; debug bundle: {bundle}"
         raise RuntimeError(
             "Could not locate AWS CLI credentials in Vocareum Details "
             f"(checked: {where}). Open Details > AWS in the Vocareum toolbar yourself to confirm the keys "
@@ -715,7 +741,7 @@ class VocareumController:
         block empty, which reads exactly like 'no credentials on the page'.
         """
         script = """() => {
-            const nodes = Array.from(document.querySelectorAll('button, a, div.btn, [role="button"], input[type="button"]'));
+            const nodes = Array.from(        document.querySelectorAll('button, a, div.btn, div.vocbtn2, [role="button"], input[type="button"], input[type="submit"]'));
             let best = null;
             for (const el of nodes) {
                 const label = (el.innerText || el.value || '').trim();
@@ -781,6 +807,43 @@ class VocareumController:
         return False
 
     CREDENTIAL_MARKERS = ("AWS_ACCESS_KEY_ID", "aws_access_key_id")
+
+    # Inventory of every control that could reveal keys, with the row text that names it.
+    AWS_DEBUG_SCRIPT = """() => Array.from(
+        document.querySelectorAll('button, a, div.btn, div.vocbtn2, [role="button"], input[type="button"], input[type="submit"]')
+    ).map(el => ({
+        tag: el.tagName.toLowerCase(),
+        text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 60),
+        id: el.id || '',
+        cls: el.className ? String(el.className).slice(0, 80) : '',
+        row: ((el.closest('tr, li, div') || {}).innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
+        visible: el.getBoundingClientRect().width > 0,
+    })).filter(item => /aws|show|details|credential/i.test(item.text + ' ' + item.row))"""
+
+    def _dump_credentials_debug(self) -> Optional[str]:
+        """Writes frame HTML and a control inventory so a failed run can be diagnosed offline."""
+        try:
+            out_dir = self.config.logs_dir / f"debug_credentials_{int(time.time())}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            logger.warning("Could not create the credential debug directory: %s", exc)
+            return None
+
+        for index, frame in enumerate(self._candidate_frames()[:6]):
+            try:
+                html = frame.content() or ""
+                (out_dir / f"frame_{index}.html").write_text(html[:400000], encoding="utf-8")
+            except Exception:
+                pass
+            try:
+                controls = frame.evaluate(self.AWS_DEBUG_SCRIPT)
+                (out_dir / "controls.jsonl").open("a", encoding="utf-8").write(
+                    json.dumps({"frame": index, "url": getattr(frame, "url", ""), "controls": controls}) + "\n"
+                )
+            except Exception:
+                continue
+        logger.info("Wrote a credential debug bundle to %s", out_dir)
+        return str(out_dir)
 
     def _credentials_from_raw_html(self) -> Optional[AWSCredentials]:
         """Last resort: find the keys in the rendered HTML, even if no control opened them.
