@@ -39,7 +39,9 @@ from lab_solver import (  # noqa: E402
     LLMConfigurationError,
     extract_json_payload,
     parse_execution_plan,
+    resolve_lab_region,
     retry_on_transient,
+    verify_aws_identity,
 )
 
 
@@ -111,6 +113,50 @@ class FakeConsolePage:
 
     def is_closed(self) -> bool:
         return False
+
+
+class FakeItem:
+    """Stand-in for a Playwright locator item, including input values."""
+
+    def __init__(self, text: str = "", value: str = "", visible: bool = True) -> None:
+        self._text = text
+        self._value = value
+        self._visible = visible
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def inner_text(self, timeout: int | None = None) -> str:
+        return self._text
+
+    def input_value(self, timeout: int | None = None) -> str:
+        return self._value
+
+
+class FakeLocatorList:
+    def __init__(self, items: list[FakeItem]) -> None:
+        self._items = items
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def nth(self, index: int) -> FakeItem:
+        return self._items[index]
+
+    @property
+    def first(self) -> FakeItem:
+        return self._items[0]
+
+    def inner_text(self, timeout: int | None = None) -> str:
+        return self._items[0].inner_text(timeout) if self._items else ""
+
+
+class FakeFrameBySelector:
+    def __init__(self, mapping: dict[str, list[FakeItem]]) -> None:
+        self._mapping = mapping
+
+    def locator(self, selector: str) -> FakeLocatorList:
+        return FakeLocatorList(self._mapping.get(selector, []))
 
 
 class FakePlanLLM:
@@ -223,8 +269,9 @@ class CoreLogicTests(unittest.TestCase):
             old_env = {k: os.environ.pop(k, None) for k in ("LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY", "VOICE_ENABLED", "VOICE_RATE", "VOICE_NAME")}
             try:
                 cfg = AgentConfig.from_env(env_path=env_file)
-                self.assertEqual(cfg.llm_provider, "gemini")
-                self.assertEqual(cfg.llm_model, "gemini-2.5-flash")
+                # Default is local: a stray cloud key must not switch the provider on its own.
+                self.assertEqual(cfg.llm_provider, "ollama")
+                self.assertEqual(cfg.llm_model, "qwen2.5-coder:7b")
                 self.assertEqual(cfg.gemini_api_key, "test-key")
                 self.assertFalse(cfg.voice_enabled)
                 self.assertEqual(cfg.voice_rate, 210)
@@ -264,7 +311,7 @@ class CoreLogicTests(unittest.TestCase):
     def test_missing_gemini_key_fails_before_any_network_call(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"
-            env_file.write_text("GEMINI_API_KEY=\n", encoding="utf-8")
+            env_file.write_text("LLM_PROVIDER=gemini\nGEMINI_API_KEY=\n", encoding="utf-8")
             old_env = {k: os.environ.pop(k, None) for k in ("LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY")}
             try:
                 cfg = AgentConfig.from_env(env_path=env_file, voice_enabled=False)
@@ -281,7 +328,10 @@ class CoreLogicTests(unittest.TestCase):
     def test_oauth_access_token_is_rejected_as_a_gemini_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"
-            env_file.write_text("GEMINI_API_KEY=ya29.a0AfH6SMBexample-access-token\n", encoding="utf-8")
+            env_file.write_text(
+                "LLM_PROVIDER=gemini\nGEMINI_API_KEY=ya29.a0AfH6SMBexample-access-token\n",
+                encoding="utf-8",
+            )
             old_env = {k: os.environ.pop(k, None) for k in ("LLM_PROVIDER", "LLM_MODEL", "GEMINI_API_KEY")}
             try:
                 cfg = AgentConfig.from_env(env_path=env_file, voice_enabled=False)
@@ -550,6 +600,69 @@ class CoreLogicTests(unittest.TestCase):
             browser_cls.assert_not_called()
             self.assertFalse((workdir / "results.json").exists())
 
+    def test_checkpoint_keys_survive_replanning(self) -> None:
+        """A re-planned lab renumbers tasks; a resumed run must still skip finished work."""
+        with temp_agent_config() as (cfg, workdir):
+            solver = LabSolver(cfg)
+            first = LabTask(
+                id="task_1",
+                title="Enable versioning",
+                description="Turn on bucket versioning.",
+                aws_cli_commands=["aws s3api put-bucket-versioning --bucket lab-bucket"],
+                verification_command="aws s3api get-bucket-versioning --bucket lab-bucket",
+            )
+            checkpoint = workdir / "checkpoints.json"
+            solver._save_checkpoint(checkpoint, "Lab", solver._task_key(first))
+
+            replanned = first.model_copy(update={"id": "task_7"})
+            plan = ExecutionPlan(lab_title="Lab", summary="s", tasks=[replanned])
+            creds = AWSCredentials(access_key_id="AKIAIOSFODNN7EXAMPLE", secret_access_key="secret")
+            results = solver.execute_plan(plan, creds, checkpoint_file=checkpoint, lab_key="Lab")
+
+        self.assertEqual(results[0]["status"], "passed")
+        self.assertEqual(results[0]["details"], "Resumed from checkpoint.")
+
+    def test_checkpoint_key_changes_when_the_task_changes(self) -> None:
+        base = LabTask(id="task_1", title="Enable versioning", description="d")
+        renamed = base.model_copy(update={"id": "task_1", "title": "Enable encryption"})
+        rekeyed = base.model_copy(update={"id": "task_9"})
+        self.assertNotEqual(LabSolver._task_key(base), LabSolver._task_key(renamed))
+        self.assertEqual(LabSolver._task_key(base), LabSolver._task_key(rekeyed))
+
+    def test_ollama_falls_back_to_plain_json_when_schema_is_rejected(self) -> None:
+        with temp_agent_config(provider="ollama") as (cfg, _workdir):
+            rejected = mock.Mock(status_code=400, text='{"error":"format must be json"}')
+            accepted = mock.Mock(status_code=200)
+            accepted.json.return_value = {"message": {"content": "{}"}}
+            accepted.raise_for_status.return_value = None
+            with mock.patch("httpx.post", side_effect=[rejected, accepted]) as post:
+                text = LLMClient(cfg).generate_json("system", "user", json_schema={"type": "object"})
+
+            self.assertEqual(text, "{}")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_args_list[1].kwargs["json"]["format"], "json")
+
+    def test_lab_region_follows_a_single_region_in_the_instructions(self) -> None:
+        stream = io.StringIO()
+        logger = self._capture_logger(stream)
+        self.assertEqual(
+            resolve_lab_region("Launch the instance in us-west-2.", "us-east-1", logger),
+            "us-west-2",
+        )
+        # Several regions mentioned: do not guess, keep the session region.
+        self.assertEqual(
+            resolve_lab_region("Replicate us-east-1 to eu-west-1.", "us-east-1", logger),
+            "us-east-1",
+        )
+
+    def test_aws_identity_failure_only_warns(self) -> None:
+        stream = io.StringIO()
+        logger = self._capture_logger(stream)
+        creds = AWSCredentials(access_key_id="AKIAIOSFODNN7EXAMPLE", secret_access_key="secret")
+        with mock.patch.object(lab_solver_module.boto3, "Session", side_effect=RuntimeError("InvalidClientTokenId")):
+            self.assertFalse(verify_aws_identity(creds, logger))
+        self.assertIn("did not authenticate", stream.getvalue())
+
     def test_ollama_missing_model_reports_pull_instructions(self) -> None:
         with temp_agent_config(provider="ollama") as (cfg, _workdir):
             response = mock.Mock(status_code=404, text='{"error": "model not found"}')
@@ -673,6 +786,64 @@ class CoreLogicTests(unittest.TestCase):
                 with self.assertRaises(browser_manager_module.CanvasLoginRequired) as ctx:
                     manager.prompt_unsubmitted_labs()
             self.assertIn("--labs", str(ctx.exception))
+
+    def test_credentials_are_read_from_a_textarea_value(self) -> None:
+        """A credentials panel in a textarea must not look empty: inner_text() returns ''."""
+        block = (
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+            "AWS_DEFAULT_REGION=us-west-2"
+        )
+        frame = FakeFrameBySelector({"textarea": [FakeItem(value=block)]})
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            text = controller._credential_text_from_frame(frame)
+            creds = parse_aws_credentials(text, default_region="us-east-1")
+        self.assertEqual(creds.access_key_id, "AKIAIOSFODNN7EXAMPLE")
+        self.assertEqual(creds.region, "us-west-2")
+
+    def test_credentials_are_read_from_a_hidden_free_body(self) -> None:
+        """Body text remains a valid source when no dedicated container exists."""
+        block = (
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE "
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        )
+        frame = FakeFrameBySelector({"body": [FakeItem(text=block)]})
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            text = controller._credential_text_from_frame(frame)
+        self.assertIn("AWS_ACCESS_KEY_ID", text)
+
+    def test_credentials_are_recovered_from_raw_html_when_controls_fail(self) -> None:
+        """If Details never opens, the keys may still be in the rendered HTML."""
+        html = (
+            "<html><body><div class='vocbtn2'>Details</div>"
+            "<pre>AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+            "AWS_DEFAULT_REGION=eu-west-1</pre></body></html>"
+        )
+
+        class HtmlFrame:
+            def content(self) -> str:
+                return html
+
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[HtmlFrame()]):
+                creds = controller._credentials_from_raw_html()
+        self.assertIsNotNone(creds)
+        self.assertEqual(creds.access_key_id, "AKIAIOSFODNN7EXAMPLE")
+        self.assertEqual(creds.region, "eu-west-1")
+
+    def test_raw_html_scan_returns_none_when_no_keys_are_present(self) -> None:
+        class EmptyFrame:
+            def content(self) -> str:
+                return "<html><body>nothing here</body></html>"
+
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
+                self.assertIsNone(controller._credentials_from_raw_html())
 
     def test_submit_confirmation_without_a_terminal_does_not_crash(self) -> None:
         """--confirm-submit must not hit EOFError after the lab work is already done."""

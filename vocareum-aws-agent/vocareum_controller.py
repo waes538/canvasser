@@ -453,7 +453,11 @@ class VocareumController:
                     frame.locator("#reportsdropdown"),
                     frame.get_by_role("button", name=re.compile(r"^\s*details\b", re.I)),
                     frame.get_by_role("link", name=re.compile(r"details", re.I)),
-                    frame.locator("div.btn:has-text('Details'), button:has-text('Details'), a:has-text('Details'), [id*='awsdetails' i]"),
+                    frame.locator(
+                        "div.btn:has-text('Details'), button:has-text('Details'), a:has-text('Details'), "
+                        "div.vocbtn2:has-text('Details'), [class*='vocbtn']:has-text('Details'), "
+                        "[id*='awsdetails' i], [id*='details' i]"
+                    ),
                 ],
             )
             if detail_btn is not None:
@@ -489,45 +493,109 @@ class VocareumController:
                 frame.page.wait_for_timeout(1000)
                 break
 
-        # Poll for credentials AJAX response and click any secondary 'Show' button inside the Credentials modal
+        # Poll for the credentials block and click any secondary 'Show' button inside the modal.
         deadline = time.monotonic() + 25.0
         clicked_modal_show = False
+        inspected: list[str] = []
         while time.monotonic() < deadline:
             for frame in self._candidate_frames():
                 try:
-                    msg_box = frame.locator("#report_aws_msg_box")
-                    if msg_box.count() > 0 and msg_box.first.is_visible():
-                        if not clicked_modal_show:
-                            modal_show = self._find_visible_control(
-                                frame,
-                                [
-                                    frame.locator("#modal-table-report-aws button:has-text('Show'), #modal-table-report-aws a:has-text('Show'), #modal-table-report-aws [role='button']:has-text('Show')"),
-                                ],
-                            )
-                            if modal_show is not None:
-                                self._click_resilient(modal_show, page=frame.page)
-                                clicked_modal_show = True
-                                frame.page.wait_for_timeout(600)
-
-                        box_text = msg_box.first.inner_text(timeout=2000)
-                        if "AWS_ACCESS_KEY_ID" in box_text or "aws_access_key_id" in box_text:
-                            creds = parse_aws_credentials(box_text, default_region=self.config.aws_default_region)
-                            logger.info("Extracted temporary AWS credentials (region=%s).", creds.region)
-                            self._dismiss_aws_modal()
-                            return creds
-
-                    body_text = frame.locator("body").inner_text(timeout=2000)
-                    if "AWS_ACCESS_KEY_ID" in body_text or "aws_access_key_id" in body_text:
-                        creds = parse_aws_credentials(body_text, default_region=self.config.aws_default_region)
+                    text = self._credential_text_from_frame(frame)
+                    if any(marker in text for marker in self.CREDENTIAL_MARKERS):
+                        creds = parse_aws_credentials(text, default_region=self.config.aws_default_region)
                         logger.info("Extracted temporary AWS credentials (region=%s).", creds.region)
                         self._dismiss_aws_modal()
                         return creds
+
+                    if not clicked_modal_show:
+                        modal_show = self._find_visible_control(
+                            frame,
+                            [
+                                frame.locator(
+                                    "#modal-table-report-aws button:has-text('Show'), "
+                                    "#modal-table-report-aws a:has-text('Show'), "
+                                    "#modal-table-report-aws [role='button']:has-text('Show'), "
+                                    ".modal.in button:has-text('Show'), .modal.in a:has-text('Show')"
+                                ),
+                            ],
+                        )
+                        if modal_show is not None:
+                            self._click_resilient(modal_show, page=frame.page)
+                            clicked_modal_show = True
+                            frame.page.wait_for_timeout(600)
+
+                    label = (frame.url or "?(detached)")[:110]
+                    if label not in inspected:
+                        inspected.append(label)
                 except Exception:
                     continue
 
             self.page.wait_for_timeout(800)
 
-        raise RuntimeError("Could not locate AWS CLI credentials in Vocareum Details.")
+        raw = self._credentials_from_raw_html()
+        if raw is not None:
+            # The keys were on the page but behind a control the click paths could not reach.
+            logger.warning(
+                "Read AWS credentials directly from the page HTML: the Details controls did not respond to clicks."
+            )
+            self._dismiss_aws_modal()
+            return raw
+
+        where = ", ".join(inspected[:4]) if inspected else "no inspectable frames"
+        raise RuntimeError(
+            "Could not locate AWS CLI credentials in Vocareum Details "
+            f"(checked: {where}). Open Details > AWS in the Vocareum toolbar yourself to confirm the keys "
+            "are on screen; if they only appear after a click this agent does not make, report the button label."
+        )
+
+    CREDENTIAL_MARKERS = ("AWS_ACCESS_KEY_ID", "aws_access_key_id")
+
+    def _credentials_from_raw_html(self) -> Optional[AWSCredentials]:
+        """Last resort: find the keys in the rendered HTML, even if no control opened them.
+
+        A Vocareum build that renders Details as a plain div can hide its contents from every
+        click path while still shipping them to the browser.
+        """
+        for frame in self._candidate_frames():
+            try:
+                html = frame.content()
+            except Exception:
+                continue
+            if not html or not any(marker in html for marker in self.CREDENTIAL_MARKERS):
+                continue
+            text = re.sub(r"<[^>]+>", " ", html)
+            text = text.replace("&quot;", '"').replace("&#x27;", "'").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+            try:
+                return parse_aws_credentials(text, default_region=self.config.aws_default_region)
+            except Exception:
+                continue
+        return None
+
+    def _credential_text_from_frame(self, frame: Frame) -> str:
+        """Collects the credential block from wherever Vocareum renders it.
+
+        Some builds put the keys in #report_aws_msg_box text, others in a <pre> or a <textarea>.
+        inner_text() returns nothing for a textarea or input, which made a perfectly visible
+        credentials panel look empty.
+        """
+        chunks: list[str] = []
+        for selector in ("#report_aws_msg_box", "#aws-credentials", "#modal-table-report-aws", "pre", "code", "textarea"):
+            try:
+                loc = frame.locator(selector)
+                for index in range(min(loc.count(), 6)):
+                    item = loc.nth(index)
+                    if not item.is_visible():
+                        continue
+                    text = item.input_value() if selector == "textarea" else item.inner_text()
+                    if text:
+                        chunks.append(text)
+            except Exception:
+                continue
+        try:
+            chunks.append(frame.locator("body").inner_text(timeout=2000))
+        except Exception:
+            pass
+        return "\n".join(chunks)
 
     def open_aws_console(self) -> Optional[Page]:
         """Clicks the Vocareum AWS toolbar button to open the federated AWS Console tab."""

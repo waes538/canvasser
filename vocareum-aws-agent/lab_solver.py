@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -241,7 +242,16 @@ def check_provider_auth(config: AgentConfig, timeout: float = 10.0) -> None:
         return
 
     if response.status_code in (400, 401, 403):
-        detail = (response.text or "").strip().replace("\n", " ")[:200]
+        # Providers wrap the one useful sentence in a wall of JSON; report just that sentence.
+        detail = " ".join((response.text or "").split())
+        try:
+            parsed = json.loads(response.text or "{}")
+            message = parsed.get("error", {}).get("message") if isinstance(parsed, dict) else None
+            if message:
+                detail = " ".join(str(message).split())
+        except Exception:
+            pass
+        detail = detail[:160]
         raise LLMConfigurationError(
             f"{attr.upper()} was rejected by {provider} (HTTP {response.status_code}: {detail}). "
             f"Refresh it with {human} and re-run; no lab was opened."
@@ -305,20 +315,31 @@ class LLMClient:
             return "".join(block.text for block in resp.content if hasattr(block, "text"))
         if provider == "ollama":
             import httpx
-            resp = httpx.post(
-                f"{self.config.ollama_base_url.rstrip('/')}/api/chat",
-                json={
-                    "model": self.config.llm_model,
-                    "format": (json_schema if json_schema is not None else "json"),
-                    "stream": False,
-                    "keep_alive": "15m",
-                    # A full-lab plan runs well past 2048 tokens; truncating it yields invalid JSON,
-                    # which is the most common way a local model "errors out" mid-lab.
-                    "options": {"num_ctx": 12288, "num_predict": 4096, "temperature": 0.1},
-                    "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-                },
-                timeout=300.0,
-            )
+
+            url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
+            payload: dict[str, Any] = {
+                "model": self.config.llm_model,
+                "format": (json_schema if json_schema is not None else "json"),
+                "stream": False,
+                "keep_alive": "15m",
+                # A full-lab plan runs well past 2048 tokens; truncating it yields invalid JSON,
+                # which is the most common way a local model "errors out" mid-lab.
+                "options": {"num_ctx": 12288, "num_predict": 4096, "temperature": 0.1},
+                "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            }
+            resp = httpx.post(url, json=payload, timeout=300.0)
+            if resp.status_code == 400 and json_schema is not None:
+                # Ollama before 0.5 rejects a JSON-schema `format` with a bare 400. Plain JSON mode
+                # plus the schema in the prompt still constrains the model enough to plan.
+                logger.warning(
+                    "Ollama rejected the JSON-schema format (HTTP 400); retrying in plain JSON mode. "
+                    "Upgrade Ollama to 0.5+ for schema-constrained output."
+                )
+                payload["format"] = "json"
+                payload["messages"] = list(payload["messages"]) + [
+                    {"role": "user", "content": "Reply with JSON only."}
+                ]
+                resp = httpx.post(url, json=payload, timeout=300.0)
             if resp.status_code == 404:
                 # Ollama answers 404 for an unknown model: a setup mistake, not a lab failure.
                 raise LLMConfigurationError(
@@ -329,6 +350,52 @@ class LLMClient:
             resp.raise_for_status()
             return resp.json()["message"]["content"]
         raise ValueError(f"Unsupported LLM_PROVIDER: {provider}")
+
+
+def resolve_lab_region(instructions_md: str, fallback: str, logger: logging.Logger) -> str:
+    """Uses the region the lab instructions name when they name exactly one.
+
+    Temporary credentials often have no region in the Details text, so every command would run
+    against aws_default_region while the rubric inspects the region the lab actually names.
+    """
+    found = re.findall(r"\b([a-z]{2}-[a-z]+-\d)\b", instructions_md or "")
+    unique = sorted(set(found))
+    if len(unique) == 1 and unique[0] != fallback:
+        logger.warning(
+            "Lab instructions specify region %s but the session reports %s; using %s.",
+            unique[0],
+            fallback,
+            unique[0],
+        )
+        return unique[0]
+    if len(unique) > 1:
+        logger.info("Lab instructions mention several regions (%s); keeping %s.", ", ".join(unique), fallback)
+    return fallback
+
+
+def verify_aws_identity(creds: "AWSCredentials", logger: logging.Logger) -> bool:
+    """Confirms the temporary credentials actually authenticate before a whole plan runs."""
+    try:
+        session = boto3.Session(
+            aws_access_key_id=creds.access_key_id,
+            aws_secret_access_key=creds.secret_access_key,
+            aws_session_token=creds.session_token or None,
+            region_name=creds.region,
+        )
+        identity = session.client("sts").get_caller_identity()
+        logger.info(
+            "AWS credentials confirmed (account %s, %s).",
+            identity.get("Account", "?"),
+            (identity.get("Arn") or "?").split("/")[-1],
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "The temporary AWS credentials did not authenticate before running tasks (%s). "
+            "Tasks will most likely fail; re-open the lab if the sandbox expired.",
+            exc,
+        )
+        return False
 
 
 PLANNER_SYSTEM_PROMPT = """You are a Principal AWS Cloud & Automation Engineer.
@@ -499,6 +566,27 @@ class LabSolver:
         return False, "Exceeded max UI fallback steps."
 
     @staticmethod
+    def _task_key(task: LabTask) -> str:
+        """Identity of a task that survives re-planning.
+
+        Task ids are LLM-assigned (task_1, task_2, ...), so a second plan for the same lab
+        renumbers them and a resumed run would skip the wrong work. Hashing what the task
+        actually does keeps the checkpoint valid across plans.
+        """
+        payload = json.dumps(
+            {
+                "title": task.title.strip(),
+                "mode": task.execution_mode,
+                "cli": list(task.aws_cli_commands),
+                "boto3": [call.model_dump() for call in task.boto3_calls],
+                "verify": task.verification_command,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+
+    @staticmethod
     def _load_checkpoints(checkpoint_file: Optional[Path], lab_key: str) -> set[str]:
         if checkpoint_file is None or not checkpoint_file.exists():
             return set()
@@ -542,7 +630,9 @@ class LabSolver:
         session = self._build_boto3_session(creds)
         results: list[dict[str, Any]] = []
         for task in plan.tasks:
-            if task.id in completed_ids:
+            task_key = self._task_key(task)
+            # The task id is accepted too, so checkpoints written before stable keys still resume.
+            if task_key in completed_ids or task.id in completed_ids:
                 logger.info("--- Skipping already-passed task %s (checkpoint) ---", task.id)
                 results.append({"id": task.id, "title": task.title, "rationale": task.rationale, "status": "passed", "details": "Resumed from checkpoint."})
                 continue
@@ -570,7 +660,7 @@ class LabSolver:
                 status = "passed" if ok else "failed"
                 details = f"api_error={exc}; ui_fallback={fb}"
             if status == "passed":
-                self._save_checkpoint(checkpoint_file, lab_key or plan.lab_title, task.id)
+                self._save_checkpoint(checkpoint_file, lab_key or plan.lab_title, task_key)
             results.append({"id": task.id, "title": task.title, "rationale": task.rationale, "status": status, "details": details})
             logger.info("Task %s finished with status=%s", task.id, status)
         return results

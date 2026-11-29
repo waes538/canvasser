@@ -65,7 +65,8 @@ class AgentConfig:
                 load_dotenv(dotenv_path=candidate, override=True)
                 break
 
-        provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+        # Local-first: a run needs no cloud key unless the operator asks for one.
+        provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
         default_models = {
             "gemini": "gemini-2.5-flash",
             "openai": "gpt-4o",
@@ -73,7 +74,7 @@ class AgentConfig:
             # Matches the model the README tells people to pull.
             "ollama": "qwen2.5-coder:7b",
         }
-        model = os.getenv("LLM_MODEL", "").strip() or default_models.get(provider, "gemini-2.5-flash")
+        model = os.getenv("LLM_MODEL", "").strip() or default_models.get(provider, "qwen2.5-coder:7b")
 
         env_voice_enabled = os.getenv("VOICE_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
         resolved_voice_enabled = env_voice_enabled if voice_enabled is None else voice_enabled

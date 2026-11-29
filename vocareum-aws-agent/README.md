@@ -93,7 +93,7 @@ chmod +x run_lab.py
 |----------|-------------|---------|
 | `HEADLESS` | Run Chromium headless (`true`/`false`). | `false` |
 | `VOICE_ENABLED` | Enable narration (`true`/`false`). | `true` |
-| `LLM_PROVIDER` | `ollama`, `gemini`, `openai`, `anthropic`. | `gemini` |
+| `LLM_PROVIDER` | `ollama`, `gemini`, `openai`, `anthropic`. | `ollama` |
 | `OLLAMA_BASE_URL` | URL of the Ollama daemon. | `http://localhost:11434` |
 | `AWS_DEFAULT_REGION` | Default AWS region for labs. | `us-east-1` |
 

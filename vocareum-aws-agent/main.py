@@ -14,7 +14,13 @@ from playwright.sync_api import Page
 
 from browser_manager import BrowserManager, CanvasLoginRequired
 from config import AgentConfig, setup_logging
-from lab_solver import LLMClient, LLMConfigurationError, LabSolver
+from lab_solver import (
+    LLMClient,
+    LLMConfigurationError,
+    LabSolver,
+    resolve_lab_region,
+    verify_aws_identity,
+)
 from narrator import Narrator
 from vocareum_controller import AWSCredentials, VocareumController
 
@@ -149,12 +155,16 @@ def process_vocareum_page(
 
         creds: AWSCredentials | None = None
         aws_console_page = None
+        region = config.aws_default_region
         if has_aws_sandbox:
             creds = vocareum.extract_aws_credentials()
+            # The lab names its region; the temporary credentials usually do not.
+            region = resolve_lab_region(instructions_md, creds.region, logger)
+            creds.region = region
+            verify_aws_identity(creds, logger)
             aws_console_page = vocareum.open_aws_console()
             browser.aws_console_page = aws_console_page
 
-        region = creds.region if creds else config.aws_default_region
         plan = solver.plan_tasks(instructions_md, region=region)
         task_results = solver.execute_plan(
             plan,
