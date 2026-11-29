@@ -924,6 +924,65 @@ class VocareumController:
         logger.warning("Could not open AWS Console tab automatically; continuing with CLI execution.")
         return None
 
+    END_LAB_PATTERN = re.compile(r"^\s*End Lab\s*$", re.I)
+
+    def end_lab(self) -> bool:
+        """Ends the running Vocareum lab session.
+
+        Submitting a lab does not stop its sandbox: Start Lab stays on the toolbar and the
+        module keeps offering the lab, so the session is only released by clicking End Lab.
+        """
+        for frame in self._candidate_frames():
+            try:
+                button = self._find_visible_control(
+                    frame,
+                    [
+                        frame.locator("#end-lab, #btn-endlab"),
+                        frame.locator(
+                            "div.vocbtn2:has-text('End Lab'), button:has-text('End Lab'), a:has-text('End Lab')"
+                        ),
+                        frame.get_by_role("button", name=self.END_LAB_PATTERN),
+                    ],
+                )
+            except Exception:
+                button = None
+            clicked = False
+            if button is not None:
+                self._click_resilient(button, page=getattr(frame, "page", None))
+                clicked = True
+            elif "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(
+                frame, r"^\s*End Lab\s*$"
+            ):
+                clicked = True
+            if not clicked:
+                continue
+            self.narrator.say("Ending the lab session", "A submitted lab keeps its sandbox until it is ended.")
+            self.page.wait_for_timeout(1200)
+            self._confirm_end_lab()
+            logger.info("Ended the Vocareum lab session.")
+            return True
+        logger.info("No 'End Lab' control was visible; leaving the session as it was.")
+        return False
+
+    def _confirm_end_lab(self) -> None:
+        """Accepts the confirmation dialog that End Lab raises, if one appears."""
+        for frame in self._candidate_frames():
+            try:
+                confirm = self._find_visible_control(
+                    frame,
+                    [
+                        frame.locator(".bootbox button:has-text('Yes'), .bootbox a:has-text('Yes')"),
+                        frame.locator(".modal.in button:has-text('Yes'), .modal.in a:has-text('Yes')"),
+                        frame.locator(".bootbox button:has-text('End Lab'), .modal.in button:has-text('End Lab')"),
+                        frame.locator(".bootbox button:has-text('OK'), .modal.in button:has-text('OK')"),
+                    ],
+                )
+            except Exception:
+                continue
+            if confirm is not None:
+                self._click_resilient(confirm, page=getattr(frame, "page", None))
+                return
+
     def submit_lab(self, confirm_submit: bool = False) -> dict:
         """Clicks Submit in Vocareum, confirms any dialog, and polls for the resulting grade."""
         if confirm_submit:

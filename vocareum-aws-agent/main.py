@@ -138,6 +138,11 @@ def process_vocareum_page(
         existing_grade = vocareum.is_lab_already_submitted()
         if existing_grade and not args.force_rerun and not args.dry_run:
             logger.info("Skipping '%s' — already graded (%s/%s).", label, existing_grade.get("score"), existing_grade.get("max_score"))
+            # An already-graded lab can still be sitting there with its sandbox running.
+            try:
+                vocareum.end_lab()
+            except Exception as exc:
+                logger.warning("Could not end the already-graded lab session: %s", exc)
             safe_close_lab_tabs(browser, logger)
             return True
 
@@ -184,6 +189,13 @@ def process_vocareum_page(
             return True
 
         grade_result = vocareum.submit_lab(confirm_submit=args.confirm_submit)
+        if grade_result.get("submitted"):
+            # Submitting does not stop the sandbox: the lab stays "open" on the toolbar and keeps
+            # holding the account's session until End Lab is clicked.
+            try:
+                vocareum.end_lab()
+            except Exception as exc:
+                logger.warning("Could not end the lab session: %s", exc)
         run_record["submission"] = grade_result
         run_record["status"] = "submitted" if grade_result.get("submitted") else "submit_aborted"
         record_result(config.results_file, run_record, logger)

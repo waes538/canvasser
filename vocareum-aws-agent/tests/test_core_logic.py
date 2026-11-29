@@ -193,6 +193,9 @@ class FakeFrameBySelector:
     def locator(self, selector: str) -> FakeLocatorList:
         return FakeLocatorList(self._mapping.get(selector, []))
 
+    def get_by_role(self, role: str, name: object = None) -> FakeLocatorList:
+        return FakeLocatorList([])
+
 
 class FakePlanLLM:
     """Returns a fixed plan, and drives the UI fallback without any network call."""
@@ -999,6 +1002,34 @@ class CoreLogicTests(unittest.TestCase):
             controller = VocareumController(mock.Mock(), None, cfg)
             with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
                 self.assertFalse(controller._click_aws_cli_show())
+
+    def test_end_lab_clicks_the_toolbar_button_and_confirms(self) -> None:
+        """Submitting leaves the sandbox running, so the session has to be ended explicitly."""
+        frame = FakeFrameBySelector({})
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]), mock.patch.object(
+                controller, "_find_visible_control", return_value=FakeItem(text="End Lab")
+            ) as finder, mock.patch.object(controller, "_click_resilient") as clicker, mock.patch.object(
+                controller, "_confirm_end_lab"
+            ) as confirmer:
+                self.assertTrue(controller.end_lab())
+        self.assertTrue(finder.called)
+        clicker.assert_called_once()
+        confirmer.assert_called_once()
+
+    def test_end_lab_is_a_no_op_when_the_button_is_absent(self) -> None:
+        frame = FakeFrameBySelector({})
+        frame.url = "https://labs.vocareum.com/main/main.php?m=clabide"
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]), mock.patch.object(
+                controller, "_find_visible_control", return_value=None
+            ), mock.patch.object(controller, "_shadow_dom_click_by_label", return_value=False), mock.patch.object(
+                controller, "_click_resilient"
+            ) as clicker:
+                self.assertFalse(controller.end_lab())
+        clicker.assert_not_called()
 
     def test_visible_credentials_are_used_without_clicking(self) -> None:
         """A panel a human already opened must be read, not re-clicked shut."""
