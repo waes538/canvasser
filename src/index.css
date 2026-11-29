@@ -1,1 +1,258 @@
 @import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --bg: #141714;
+  --bg-raise: #1c211c;
+  --ink: #f4f0e6;
+  --muted: #c4bbaa;
+  --line: #343b34;
+  --accent: #e0a84a;
+  --accent-ink: #1a1408;
+  --danger: #f0a090;
+  --ok: #b7d7a8;
+  font-family: "Source Serif 4", Georgia, serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at top left, rgba(224, 168, 74, 0.16), transparent 28rem),
+    var(--bg);
+  color: var(--ink);
+}
+
+button,
+textarea,
+code,
+.eyebrow,
+.actions,
+.shot,
+.status {
+  font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+}
+
+.page {
+  width: min(1120px, calc(100% - 2rem));
+  margin: 0 auto;
+  padding: 2.5rem 0 4rem;
+}
+
+.hero h1 {
+  margin: 0.2rem 0 0.6rem;
+  font-size: clamp(2.6rem, 6vw, 4.6rem);
+  font-weight: 650;
+  letter-spacing: -0.04em;
+  line-height: 0.95;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.lede,
+.card p,
+.asset-list span,
+.note,
+.plan p {
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.lede {
+  max-width: 42rem;
+  font-size: 1.15rem;
+}
+
+.panel {
+  margin-top: 1.5rem;
+  padding: 1.25rem;
+  min-width: 0;
+  background: rgba(28, 33, 28, 0.92);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+
+.panel h2 {
+  margin: 0 0 1rem;
+  font-size: 1.7rem;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.8rem;
+}
+
+.card,
+.asset-list li,
+.plan li {
+  background: #121612;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.card {
+  padding: 0.9rem 1rem 1rem;
+}
+
+.card h3,
+.plan h4 {
+  margin: 0 0 0.35rem;
+}
+
+.card code,
+.asset-list code {
+  display: block;
+  margin-bottom: 0.45rem;
+  color: var(--accent);
+  font-size: 0.82rem;
+}
+
+.card p,
+.asset-list span {
+  margin: 0;
+}
+
+.asset-list,
+.runs,
+.plan {
+  display: grid;
+  gap: 0.7rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.asset-list li,
+.runs li,
+.plan li {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.8rem 0.9rem;
+}
+
+.runs li {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.status {
+  color: var(--danger);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+label {
+  display: block;
+  margin-bottom: 0.4rem;
+  font-family: "IBM Plex Sans", sans-serif;
+  font-size: 0.92rem;
+}
+
+textarea {
+  width: 100%;
+  padding: 0.85rem 0.9rem;
+  color: var(--ink);
+  background: #101410;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  resize: vertical;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 0.8rem;
+}
+
+button {
+  padding: 0.65rem 0.9rem;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+button.primary {
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.error {
+  color: var(--danger);
+}
+
+.caution {
+  color: var(--ok) !important;
+}
+
+pre {
+  max-width: 100%;
+  margin: 0;
+  padding: 0.75rem;
+  overflow-x: auto;
+  background: #0c0f0c;
+  border-radius: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.shot-layout {
+  display: grid;
+  grid-template-columns: 1.4fr 0.8fr;
+  gap: 0.8rem;
+  margin-top: 1rem;
+}
+
+.shot-layout img {
+  width: 100%;
+  height: 320px;
+  object-fit: cover;
+  object-position: top;
+  background: #000;
+  border-radius: 12px;
+}
+
+.shot-list {
+  display: grid;
+  align-content: start;
+  gap: 0.4rem;
+}
+
+.shot {
+  text-align: left;
+  font-size: 0.78rem;
+}
+
+.shot.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (max-width: 800px) {
+  .shot-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .shot-layout img {
+    height: 200px;
+  }
+}
