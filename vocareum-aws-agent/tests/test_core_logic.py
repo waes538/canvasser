@@ -810,6 +810,33 @@ class CoreLogicTests(unittest.TestCase):
                     manager.prompt_unsubmitted_labs()
             self.assertIn("--labs", str(ctx.exception))
 
+    def test_sandbox_timer_parsing(self) -> None:
+        self.assertEqual(VocareumController._sandbox_timer_seconds("00:00"), 0)
+        self.assertEqual(VocareumController._sandbox_timer_seconds("2:32"), 152)
+        self.assertEqual(VocareumController._sandbox_timer_seconds("01:59:32"), 7172)
+        self.assertIsNone(VocareumController._sandbox_timer_seconds("no timer here"))
+
+    def test_sandbox_is_not_ready_while_the_clock_reads_zero(self) -> None:
+        """00:00 means provisioning has not started; keys are not available yet."""
+        frame = FakeFrameBySelector(
+            {"body": [FakeItem(text="AWS 00:00 Start Lab End Lab AWS Details Details")]}
+        )
+        frame.url = "https://labs.vocareum.com/main/main.php?m=clabide"
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                self.assertFalse(controller._is_aws_sandbox_ready())
+
+    def test_sandbox_is_ready_once_the_countdown_runs(self) -> None:
+        frame = FakeFrameBySelector(
+            {"body": [FakeItem(text="AWS 01:59:32 End Lab AWS Details Submit")]}
+        )
+        frame.url = "https://labs.vocareum.com/main/main.php?m=clabide"
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                self.assertTrue(controller._is_aws_sandbox_ready())
+
     def test_aws_details_is_preferred_over_the_plain_details_button(self) -> None:
         """'Details' opens submission metadata; the keys are behind 'AWS Details'."""
         aws_item = FakeItem(text="AWS Details")

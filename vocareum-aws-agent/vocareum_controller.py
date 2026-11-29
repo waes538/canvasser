@@ -319,6 +319,17 @@ class VocareumController:
                 except Exception:
                     continue
 
+    @staticmethod
+    def _sandbox_timer_seconds(text: str) -> Optional[int]:
+        """Reads the Vocareum countdown. '00:00' means the sandbox is not up yet, not that it is."""
+        match = re.search(r"\b(\d{1,3}):(\d{2})(?::(\d{2}))?\b", text or "")
+        if not match:
+            return None
+        first, second, third = match.group(1), match.group(2), match.group(3)
+        if third is None:
+            return int(first) * 60 + int(second)
+        return int(first) * 3600 + int(second) * 60 + int(third)
+
     def _is_aws_sandbox_ready(self) -> bool:
         """
         Returns True only when the Vocareum AWS sandbox is actively running and finished provisioning:
@@ -342,12 +353,16 @@ class VocareumController:
 
             try:
                 body_text = frame.locator("body").inner_text(timeout=2000)
-                has_toolbar = "end lab" in body_text.lower() or "start lab" in body_text.lower() or "details" in body_text.lower()
+                lowered = body_text.lower()
+                has_toolbar = "end lab" in lowered or "start lab" in lowered or "details" in lowered
                 if not has_toolbar:
                     continue
                 if "--:--" in body_text:
                     continue
-                if re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", body_text):
+                seconds = self._sandbox_timer_seconds(body_text)
+                # Sandboxes routinely take minutes to provision; a 00:00 countdown means the
+                # clock has not started, so the keys are not there yet.
+                if seconds is not None and seconds > 0:
                     return True
             except Exception:
                 continue
@@ -397,11 +412,15 @@ class VocareumController:
 
         logger.info("Waiting up to %ds for Vocareum AWS sandbox to become ready...", wait_budget)
         ready_deadline = time.monotonic() + float(wait_budget)
+        last_report = time.monotonic()
         while time.monotonic() < ready_deadline:
             if self._is_aws_sandbox_ready():
                 logger.info("Vocareum AWS sandbox is ready.")
                 self._dismiss_aws_modal()
                 return True
+            if time.monotonic() - last_report >= 30.0:
+                logger.info("Still provisioning: %ds left before this attempt gives up.", int(ready_deadline - time.monotonic()))
+                last_report = time.monotonic()
             self.page.wait_for_timeout(2000)
 
         raise TimeoutError(f"Vocareum AWS sandbox did not become ready within {wait_budget} seconds.")

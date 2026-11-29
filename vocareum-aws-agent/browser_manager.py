@@ -101,7 +101,9 @@ class BrowserManager:
             user_data_dir=str(session_dir),
             headless=self.config.headless,
             accept_downloads=True,
-            viewport={"width": 1440, "height": 900},
+            # Headful runs follow the real window, so the window can be moved or resized freely.
+            # Headless keeps a fixed viewport, where there is no window to speak of.
+            viewport=None if not self.config.headless else {"width": 1440, "height": 900},
             args=["--disable-blink-features=AutomationControlled"],
         )
         self.context.set_default_timeout(30000)
