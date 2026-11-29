@@ -739,6 +739,21 @@ class CoreLogicTests(unittest.TestCase):
         self.assertIn("No lab identifiers given", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
+    def test_run_lab_reports_a_missing_sibling_module_cleanly(self) -> None:
+        """A partial copy of the folder must explain itself, not raise ModuleNotFoundError."""
+        stderr = io.StringIO()
+        missing = ModuleNotFoundError("No module named 'narrator'")
+        with mock.patch.object(run_lab_launcher, "_main", None), mock.patch.object(
+            run_lab_launcher, "_MAIN_IMPORT_ERROR", missing
+        ), mock.patch.object(sys, "argv", ["run_lab.py"]), contextlib.redirect_stderr(stderr):
+            exit_code = run_lab_launcher.main()
+        output = stderr.getvalue()
+        self.assertEqual(exit_code, 2)
+        self.assertIn("narrator", output)
+        self.assertIn("sibling modules", output)
+        self.assertIn("git pull", output)
+        self.assertNotIn("Traceback", output)
+
     def test_run_lab_without_labs_reaches_the_numbered_picker(self) -> None:
         """Omitting --labs must fall through to main.py's numbered list, not exit 2."""
         saved = {k: os.environ.get(k) for k in ("HEADLESS", "VOICE_ENABLED")}

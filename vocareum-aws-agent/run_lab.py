@@ -30,7 +30,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # ``main.py`` defines a ``main()`` function that reads ``sys.argv`` directly.
 # We import it lazily after adjusting ``sys.path``.
-from main import main as _main  # noqa: E402
+try:
+    from main import main as _main  # noqa: E402
+    _MAIN_IMPORT_ERROR: "ModuleNotFoundError | None" = None
+except ModuleNotFoundError as exc:  # pragma: no cover - only on a partial copy of the folder
+    # Copying run_lab.py (or a changed-files bundle) without its siblings used to surface as a
+    # bare traceback pointing at an internal import. Say what is actually wrong instead.
+    _main = None
+    _MAIN_IMPORT_ERROR = exc
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run one or many Vocareum AWS labs")
@@ -51,7 +58,18 @@ def _parse_args() -> argparse.Namespace:
     narrate_group.add_argument("--no-narrate", dest="narrate", action="store_false", help="Disable narration")
     return parser.parse_args()
 
+MISSING_MODULE_HELP = (
+    "run_lab.py must sit in the same folder as its sibling modules "
+    "(main.py, browser_manager.py, narrator.py, config.py, lab_solver.py, vocareum_controller.py). "
+    "Get the whole folder (git clone / git pull) rather than copying individual files."
+)
+
+
 def main() -> int:
+    if _main is None:
+        detail = str(_MAIN_IMPORT_ERROR) if _MAIN_IMPORT_ERROR else "a sibling module is missing"
+        print(f"Cannot start: {detail} {MISSING_MODULE_HELP}", file=sys.stderr)
+        return 2
     args = _parse_args()
     labs: list[str] = []
     if args.labs is not None:
