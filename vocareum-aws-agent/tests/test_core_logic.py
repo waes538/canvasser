@@ -1086,6 +1086,20 @@ class CoreLogicTests(unittest.TestCase):
             titles = browser_manager_module.graded_lab_titles(results)
         self.assertEqual(titles, ["174-Lab A"])
 
+    def test_reset_session_deletes_the_saved_profile(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            profile = Path(cfg.browser_session_dir).resolve()
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "Cookies").write_text("state", encoding="utf-8")
+            logger = self._capture_logger(io.StringIO())
+            agent_main.reset_browser_session(cfg, logger)
+        self.assertFalse(profile.exists())
+
+    def test_reset_session_refuses_to_delete_a_bare_root(self) -> None:
+        logger = self._capture_logger(io.StringIO())
+        agent_main.reset_browser_session(mock.Mock(browser_session_dir=Path("/")), logger)
+        self.assertTrue(Path("/").exists())
+
     def test_stale_aws_cookies_are_expired_but_canvas_is_kept(self) -> None:
         """A previous lab's console session blocks the next account from signing in."""
         context = mock.Mock()

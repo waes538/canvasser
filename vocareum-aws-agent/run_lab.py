@@ -55,6 +55,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", help="Run browser headless")
     parser.add_argument("--force-rerun", action="store_true", help="Run labs even if already graded")
     parser.add_argument("--inspect-dom", action="store_true", help="Dump the lab page state and exit")
+    parser.add_argument(
+        "--reset-session",
+        action="store_true",
+        help="Delete the saved browser profile first, so you sign in to Canvas and AWS again",
+    )
     narrate_group = parser.add_mutually_exclusive_group()
     narrate_group.add_argument("--narrate", dest="narrate", action="store_true", default=True, help="Enable narration (default)")
     narrate_group.add_argument("--no-narrate", dest="narrate", action="store_false", help="Disable narration")
@@ -102,6 +107,8 @@ def main() -> int:
         sys.argv.append("--force-rerun")
     if args.inspect_dom:
         sys.argv.append("--inspect-dom")
+    if args.reset_session:
+        sys.argv.append("--reset-session")
     # Always pass the choice explicitly: main.py's flag defaults to False, so omitting
     # --narrate silently turned narration off no matter what the environment said.
     sys.argv.append("--narrate" if args.narrate else "--no-narrate")

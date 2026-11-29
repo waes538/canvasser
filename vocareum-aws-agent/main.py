@@ -95,6 +95,20 @@ def safe_close_lab_tabs(browser: BrowserManager, logger: logging.Logger) -> None
         logger.warning("Could not close lab tabs: %s", exc)
 
 
+def reset_browser_session(config: AgentConfig, logger: logging.Logger) -> None:
+    """Deletes the saved browser profile so the next run has to sign in again."""
+    target = Path(config.browser_session_dir).expanduser().resolve()
+    # Only ever delete a profile directory: resetting must not be able to walk up into home.
+    if target.name in ("", ".", "..") or target == Path.home().resolve() or target == Path(target.anchor):
+        logger.warning("Refusing to delete %s as a browser profile.", target)
+        return
+    if not target.exists():
+        logger.info("No saved browser session at %s; nothing to reset.", target)
+        return
+    shutil.rmtree(target, ignore_errors=True)
+    logger.info("Deleted the saved browser session at %s; this run will ask you to sign in.", target)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Autonomous Canvas LMS + Vocareum AWS Lab Agent")
     parser.add_argument("--labs", nargs="+", help="Ordered list of Canvas lab title prefixes/substrings or URLs.")
@@ -106,6 +120,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--force-rerun", action="store_true", help="Re-run labs even if already graded 1/1.")
     parser.add_argument("--stop-on-error", action="store_true", help="Stop batch if any lab fails.")
     parser.add_argument("--inspect-dom", action="store_true", help="Dump Vocareum iframe DOM and exit.")
+    parser.add_argument(
+        "--reset-session",
+        action="store_true",
+        help="Delete the saved browser profile first, so Canvas and AWS sign-in are repeated.",
+    )
     parser.add_argument("--headless", action="store_true", help="Run Chromium headless.")
     parser.add_argument("--narrate", action=argparse.BooleanOptionalAction, default=False, help="Enable voice narration.")
     parser.add_argument("--env-file", default=".env", help="Path to .env file.")
@@ -239,6 +258,9 @@ def main() -> int:
         print(f"Invalid configuration: {exc}", file=sys.stderr)
         return 2
     logger = setup_logging(config.logs_dir)
+
+    if args.reset_session:
+        reset_browser_session(config, logger)
 
     if not args.inspect_dom and not args.dry_run and shutil.which("aws") is None:
         # aws_cli is the planner's preferred mode: without the CLI almost every task fails and the
