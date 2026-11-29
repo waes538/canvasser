@@ -150,7 +150,9 @@ def process_vocareum_page(
             record_result(config.results_file, run_record, logger)
             # An already-graded lab can still be sitting there with its sandbox running.
             try:
+                vocareum.wait_for_ui_to_settle(2.0)
                 vocareum.end_lab()
+                vocareum.wait_for_ui_to_settle(2.0)
             except Exception as exc:
                 logger.warning("Could not end the already-graded lab session: %s", exc)
             safe_close_lab_tabs(browser, logger)
@@ -201,9 +203,12 @@ def process_vocareum_page(
         grade_result = vocareum.submit_lab(confirm_submit=args.confirm_submit)
         if grade_result.get("submitted"):
             # Submitting does not stop the sandbox: the lab stays "open" on the toolbar and keeps
-            # holding the account's session until End Lab is clicked.
+            # holding the account's session until End Lab is clicked. Let the grade land first,
+            # then end it and let the toolbar settle before this run moves on.
             try:
+                vocareum.wait_for_ui_to_settle()
                 vocareum.end_lab()
+                vocareum.wait_for_ui_to_settle()
             except Exception as exc:
                 logger.warning("Could not end the lab session: %s", exc)
         run_record["submission"] = grade_result
@@ -286,6 +291,8 @@ def main() -> int:
                     logger.info("=== Skipping Lab %d/%d '%s' (already passed 1/1 in results.json) ===", idx, len(requested_labs), target)
                     continue
                 logger.info("=== Queued Lab %d/%d: %s ===", idx, len(requested_labs), target)
+                # Nothing left over from the previous lab should be spoken over this one.
+                narrator.clear()
                 try:
                     is_url = target.lower().startswith(("http://", "https://"))
                     voc_page, resolved_title = browser.navigate_to_lab(

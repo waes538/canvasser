@@ -1003,6 +1003,34 @@ class CoreLogicTests(unittest.TestCase):
             with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
                 self.assertFalse(controller._click_aws_cli_show())
 
+    def test_narrator_drops_speech_that_fell_behind_the_run(self) -> None:
+        """Late speech describes a step that is no longer on screen, so it is dropped."""
+        spoken: list[str] = []
+        with Narrator(enabled=True, speak_fn=spoken.append, max_lag_sec=0) as narrator:
+            narrator.say("Extracting temporary AWS credentials")
+            narrator.flush(timeout=1.0)
+        self.assertEqual(spoken, [])
+
+    def test_narrator_clear_drops_pending_speech(self) -> None:
+        gate = threading.Event()
+        spoken: list[str] = []
+
+        def speak(text: str) -> None:
+            spoken.append(text)
+            gate.wait(2)
+
+        narrator = Narrator(enabled=True, speak_fn=speak)
+        try:
+            narrator.say("first")
+            time.sleep(0.2)
+            narrator.say("second")
+            narrator.clear()
+            gate.set()
+            narrator.flush(timeout=2.0)
+        finally:
+            narrator.close()
+        self.assertEqual(spoken, ["first"])
+
     def test_submission_count_marks_a_lab_as_submitted(self) -> None:
         """A completed lab can show a submission count with no score fraction anywhere."""
         frame = FakeFrameBySelector(
@@ -1057,6 +1085,13 @@ class CoreLogicTests(unittest.TestCase):
             )
             titles = browser_manager_module.graded_lab_titles(results)
         self.assertEqual(titles, ["174-Lab A"])
+
+    def test_ui_settle_pauses_before_acting(self) -> None:
+        page = mock.Mock()
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(page, None, cfg)
+            controller.wait_for_ui_to_settle(2.0)
+        page.wait_for_timeout.assert_called_once_with(2000)
 
     def test_end_lab_clicks_the_toolbar_button_and_confirms(self) -> None:
         """Submitting leaves the sandbox running, so the session has to be ended explicitly."""

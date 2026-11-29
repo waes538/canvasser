@@ -247,11 +247,15 @@ class BrowserManager:
                         .join(' ')
                         .toLowerCase();
 
+                    // Any full-marks fraction counts, not just the literal 1/1: a lab worth
+                    // 2 points reads 2/2 and used to be offered again.
+                    const frac = rowText.match(/(\\d+(?:\\.\\d+)?)\\s*\\/\\s*(\\d+(?:\\.\\d+)?)/);
+                    const fullMarks = !!frac && parseFloat(frac[2]) > 0 && parseFloat(frac[1]) >= parseFloat(frac[2]);
                     const isSubmitted =
-                        /\\bsubmitted\\b/i.test(rowText) ||
+                        /\\bsubmitted\\b|\\bgraded\\b/i.test(rowText) ||
                         row.querySelector('.icon-check, .completed, .requirement-completed') !== null ||
                         /\\bcompleted\\b|\\bchecked\\b/.test(aria) ||
-                        /\\b1\\s*\\/\\s*1\\b/.test(rowText);
+                        fullMarks;
 
                     if (isSubmitted) return;
 

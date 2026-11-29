@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable, Optional
 
 logger = logging.getLogger("vocareum_agent.narrator")
@@ -20,12 +21,16 @@ class Narrator:
         rate: int = 185,
         voice: str = "",
         speak_fn: Optional[Callable[[str], None]] = None,
+        max_lag_sec: float = 8.0,
     ) -> None:
         self.enabled = enabled
         self.rate = rate
         self.voice = voice.strip()
+        self.max_lag_sec = max_lag_sec
         self._custom_speak_fn = speak_fn
-        self._queue: queue.Queue[Optional[str]] = queue.Queue()
+        # Items are timestamped so speech that has fallen behind the run can be dropped instead
+        # of played late, where it would describe a step that is no longer on screen.
+        self._queue: queue.Queue[Optional[tuple[float, str]]] = queue.Queue()
         self._stop_event = threading.Event()
         self._engine = None
         self._backend_name = "console"
@@ -139,8 +144,15 @@ class Narrator:
                 self._queue.task_done()
                 break
 
+            queued_at, text = item
+            age = time.monotonic() - queued_at
+            if age > self.max_lag_sec:
+                logger.info("Dropped narration that was %.0fs behind the run: %s", age, text)
+                self._queue.task_done()
+                continue
+
             try:
-                speak(item)
+                speak(text)
             except Exception as exc:
                 logger.warning("TTS playback error (falling back to log only): %s", exc)
             finally:
@@ -172,15 +184,23 @@ class Narrator:
         logger.info("[NARRATOR] %s", message)
         if self.enabled and self._worker is not None and not self._stop_event.is_set():
             try:
-                self._queue.put_nowait(message)
+                self._queue.put_nowait((time.monotonic(), message))
             except queue.Full:
                 logger.debug("Narrator queue full; skipped speech for: %s", message)
+
+    def clear(self) -> None:
+        """Drops narration that has not been spoken yet, e.g. when moving to the next lab."""
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                return
 
     def flush(self, timeout: float = 5.0) -> None:
         """Waits briefly for queued speech items to complete without blocking indefinitely."""
         if not self.enabled or self._worker is None:
             return
-        import time
 
         deadline = time.monotonic() + timeout
         while not self._queue.empty() and time.monotonic() < deadline:

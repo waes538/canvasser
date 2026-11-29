@@ -223,7 +223,30 @@ class VocareumController:
                 )
 
     def is_lab_already_submitted(self) -> Optional[dict]:
-        """Checks if Vocareum already displays a passing grade (e.g. 1/1 or 100/100) for this assignment."""
+        """Reads any submission count or passing grade Vocareum already records for this lab."""
+        state = self._submission_state()
+        if state is not None:
+            return state
+        # The counts sit behind the toolbar's Details control, not in the page body, so a lab
+        # submitted in an earlier session looks untouched until that control is opened.
+        try:
+            opened = self._click_generic_details()
+        except Exception as exc:
+            logger.debug("Could not open Details to read the submission state: %s", exc)
+            opened = False
+        if not opened:
+            return None
+        try:
+            self.page.wait_for_timeout(1000)
+            state = self._submission_state()
+        finally:
+            for frame in self._candidate_frames():
+                self._dismiss_any_modal(frame)
+                break
+        return state
+
+    def _submission_state(self) -> Optional[dict]:
+        """Scans the frames for a passing grade or a positive submission count."""
         for frame in self._candidate_frames():
             try:
                 body_text = frame.locator("body").inner_text(timeout=2500)
@@ -989,6 +1012,19 @@ class VocareumController:
         logger.warning("Could not open AWS Console tab automatically; continuing with CLI execution.")
         return None
 
+    # Vocareum's sandbox is slow: after Submit the toolbar stays busy for a few seconds and
+    # clicks during that window are silently dropped. Pause instead of racing it.
+    SETTLE_SEC = 4.0
+
+    def wait_for_ui_to_settle(self, seconds: Optional[float] = None) -> None:
+        """Pauses so the Vocareum UI can finish what it is doing before the next click."""
+        pause = self.SETTLE_SEC if seconds is None else seconds
+        try:
+            self.page.wait_for_timeout(int(pause * 1000))
+            logger.info("Waited %.1fs for the Vocareum UI to settle.", pause)
+        except Exception as exc:
+            logger.debug("Could not pause for the UI to settle: %s", exc)
+
     END_LAB_PATTERN = re.compile(r"^\s*End Lab\s*$", re.I)
 
     def end_lab(self) -> bool:
@@ -1021,6 +1057,8 @@ class VocareumController:
                 clicked = True
             if not clicked:
                 continue
+            # Let the toolbar finish re-enabling itself before asking it to end the session.
+            self.wait_for_ui_to_settle(1.5)
             self.narrator.say("Ending the lab session", "A submitted lab keeps its sandbox until it is ended.")
             self.page.wait_for_timeout(1200)
             self._confirm_end_lab()
