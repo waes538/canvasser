@@ -154,11 +154,21 @@ class FakeLocatorList:
 class LabeledFrame:
     """Frame double that answers accessibility-by-role and by-text lookups."""
 
-    def __init__(self, by_role: dict | None = None, by_text: dict | None = None) -> None:
+    def __init__(
+        self,
+        by_role: dict | None = None,
+        by_text: dict | None = None,
+        panel_after_click: str = "Cloud Access AWS CLI: Show SSH key Show",
+    ) -> None:
         self._by_role = by_role or {}
         self._by_text = by_text or {}
+        self.panel_after_click = panel_after_click
+        self.panel_open = False
         self.page = mock.Mock()
         self.url = "https://labs.vocareum.com/main/main.php?m=clabide&mode=s"
+
+    def mark_open(self, *_args, **_kwargs) -> None:
+        self.panel_open = True
 
     @staticmethod
     def _key(name: object) -> str:
@@ -171,6 +181,8 @@ class LabeledFrame:
         return FakeLocatorList(self._by_text.get(self._key(pattern), []))
 
     def locator(self, selector: str) -> FakeLocatorList:
+        if selector == "body" and self.panel_open:
+            return FakeLocatorList([FakeItem(text=self.panel_after_click)])
         return FakeLocatorList([])
 
 
@@ -844,7 +856,7 @@ class CoreLogicTests(unittest.TestCase):
         with temp_agent_config() as (cfg, _workdir):
             controller = VocareumController(mock.Mock(), None, cfg)
             with mock.patch.object(controller, "_candidate_frames", return_value=[frame]), mock.patch.object(
-                controller, "_click_resilient"
+                controller, "_click_resilient", side_effect=frame.mark_open
             ) as click:
                 opened = controller._open_credentials_panel()
         self.assertTrue(opened)
@@ -852,15 +864,70 @@ class CoreLogicTests(unittest.TestCase):
 
     def test_generic_details_is_only_used_when_no_aws_control_exists(self) -> None:
         plain = FakeItem(text="Details")
-        frame = LabeledFrame(by_role={("button", r"^\s*details\b"): [plain]})
+        frame = LabeledFrame(
+            by_role={("button", r"^\s*details\b"): [plain]},
+            panel_after_click="Submission Details Submission count: None Total allowed: 20",
+        )
         with temp_agent_config() as (cfg, _workdir):
             controller = VocareumController(mock.Mock(), None, cfg)
             with mock.patch.object(controller, "_candidate_frames", return_value=[frame]), mock.patch.object(
-                controller, "_click_resilient"
+                controller, "_click_resilient", side_effect=frame.mark_open
             ) as click:
-                opened = controller._open_credentials_panel()
-        self.assertTrue(opened)
+                controller._open_credentials_panel()
+        click.assert_called_once()
         self.assertIs(click.call_args[0][0], plain)
+
+    def test_submission_details_is_rejected_as_the_credentials_panel(self) -> None:
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            submission = FakeFrameBySelector(
+                {"body": [FakeItem(text="Details: Submission Details Submission count: None Total allowed: 20 Due date: None")]}
+            )
+            drawer = FakeFrameBySelector(
+                {"body": [FakeItem(text="Cloud Access AWS CLI: Show Remaining session time: 02:43:46 SSH key")]}
+            )
+            self.assertFalse(controller._credentials_panel_visible(submission))
+            self.assertTrue(controller._credentials_panel_visible(drawer))
+
+    def test_aws_cli_show_is_clicked_by_coordinates(self) -> None:
+        """The drawer has two Show buttons; only the AWS CLI row one reveals the keys."""
+
+        class DrawerFrame:
+            url = "https://labs.vocareum.com/main/main.php?m=clabide"
+
+            def __init__(self) -> None:
+                self.page = mock.Mock()
+
+            def evaluate(self, script):
+                return {"x": 120, "y": 40}
+
+            def frame_element(self):
+                raise RuntimeError("main frame has no parent element")
+
+        frame = DrawerFrame()
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[frame]):
+                self.assertTrue(controller._click_aws_cli_show())
+        frame.page.mouse.click.assert_called_once_with(120.0, 40.0)
+
+    def test_aws_cli_show_reports_false_when_no_match(self) -> None:
+        class EmptyFrame:
+            url = "https://labs.vocareum.com/main/main.php?m=clabide"
+
+            def __init__(self) -> None:
+                self.page = mock.Mock()
+
+            def evaluate(self, script):
+                return None
+
+            def frame_element(self):
+                return None
+
+        with temp_agent_config() as (cfg, _workdir):
+            controller = VocareumController(mock.Mock(), None, cfg)
+            with mock.patch.object(controller, "_candidate_frames", return_value=[EmptyFrame()]):
+                self.assertFalse(controller._click_aws_cli_show())
 
     def test_credentials_are_read_from_a_textarea_value(self) -> None:
         """A credentials panel in a textarea must not look empty: inner_text() returns ''."""

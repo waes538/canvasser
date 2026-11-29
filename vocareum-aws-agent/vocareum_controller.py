@@ -466,8 +466,12 @@ class VocareumController:
         self.narrator.say("Extracting temporary AWS credentials", "Opening Vocareum Details to retrieve session keys.")
 
         self._open_credentials_panel()
+        if not self._click_aws_cli_show():
+            self._reveal_aws_keys()
+        return self._collect_until_credentials()
 
-        # Click either the direct '#showawsbtn' in the Details table or an 'AWS' dropdown menuitem
+    def _reveal_aws_keys(self) -> None:
+        """Older builds: a direct '#showawsbtn' in the Details table, or an 'AWS' dropdown item."""
         for frame in self._candidate_frames():
             show_btn = self._find_visible_control(
                 frame,
@@ -492,6 +496,7 @@ class VocareumController:
                 frame.page.wait_for_timeout(1000)
                 break
 
+    def _collect_until_credentials(self) -> AWSCredentials:
         # Poll for the credentials block and click any secondary 'Show' button inside the modal.
         deadline = time.monotonic() + 25.0
         clicked_modal_show = False
@@ -562,31 +567,144 @@ class VocareumController:
         due date) and Canvas pages have their own 'Details' button, so a loose match opens the
         wrong dialog and the keys never appear.
         """
-        for pattern in self.CREDENTIAL_PANEL_LABELS:
-            regex = re.compile(pattern, re.I)
-            for frame in self._candidate_frames():
+        attempts = 0
+        for frame in self._candidate_frames():
+            for pattern in self.CREDENTIAL_PANEL_LABELS:
+                regex = re.compile(pattern, re.I)
                 try:
-                    control = self._find_visible_control(
-                        frame,
-                        [
-                            frame.get_by_role("button", name=regex),
-                            frame.get_by_role("link", name=regex),
-                            frame.get_by_text(regex),
-                        ],
-                    )
+                    locators = [
+                        frame.get_by_role("button", name=regex),
+                        frame.get_by_role("link", name=regex),
+                        frame.get_by_text(regex),
+                    ]
                 except Exception:
-                    control = None
-                if control is not None:
-                    logger.info("Opening the AWS credentials panel via %r in frame %s", pattern, frame.url)
-                    self._click_resilient(control, page=frame.page)
-                    frame.page.wait_for_timeout(1200)
+                    continue
+                for locator in locators:
+                    for control in self._visible_items(locator):
+                        if attempts >= 6:
+                            break
+                        attempts += 1
+                        self._click_resilient(control, page=frame.page)
+                        frame.page.wait_for_timeout(1200)
+                        if self._credentials_panel_visible(frame):
+                            logger.info("Opened the AWS credentials panel via %r", pattern)
+                            return True
+                        # Something opened, but not the key panel (a submission 'Details' or a
+                        # stray 'Details' on Canvas): close it and try the next control.
+                        logger.info("The %r control opened something other than the key panel; trying another.", pattern)
+                        self._dismiss_any_modal(frame)
+
+            if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, r"aws\s*details"):
+                frame.page.wait_for_timeout(1200)
+                if self._credentials_panel_visible(frame):
                     return True
-                if "vocareum.com" in (frame.url or "").lower() and self._shadow_dom_click_by_label(frame, pattern):
-                    frame.page.wait_for_timeout(1200)
-                    return True
+                self._dismiss_any_modal(frame)
 
         logger.warning("No AWS credentials control matched; falling back to a generic 'Details' control.")
-        return self._click_generic_details()
+        if self._click_generic_details():
+            return self._credentials_panel_visible(self.page)
+        return False
+
+    def _visible_items(self, locator) -> list:
+        """Every visible element behind a locator, in document order."""
+        items: list = []
+        try:
+            count = locator.count()
+        except Exception:
+            return items
+        for index in range(count):
+            try:
+                item = locator.nth(index)
+                if item.is_visible():
+                    items.append(item)
+            except Exception:
+                continue
+        return items
+
+    def _credentials_panel_visible(self, frame) -> bool:
+        """True when the AWS key drawer is open, or the keys are already on screen.
+
+        The drawer names its own sections ('Cloud Access', 'AWS CLI'); the submission 'Details'
+        panel shows submission counts and a due date instead, so it is rejected here.
+        """
+        try:
+            text = self._credential_text_from_frame(frame).lower()
+        except Exception:
+            text = ""
+        if any(marker.lower() in text for marker in self.CREDENTIAL_MARKERS):
+            return True
+        if "aws cli" in text or "cloud access" in text:
+            return True
+        try:
+            modal = frame.locator("#modal-table-report-aws")
+            if modal.count() > 0 and modal.first.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _dismiss_any_modal(self, frame) -> None:
+        """Closes whatever dialog the wrong click opened, so the toolbar is reachable again."""
+        try:
+            frame.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        for selector in (".modal.in button.close", "#modal-table-report-aws button.close", ".bootbox .close"):
+            try:
+                for item in self._visible_items(frame.locator(selector)):
+                    self._click_resilient(item, page=frame.page)
+                    break
+            except Exception:
+                continue
+        frame.page.wait_for_timeout(300)
+
+    def _click_aws_cli_show(self) -> bool:
+        """Clicks the 'Show' button in the AWS CLI row of the AWS Details drawer.
+
+        The same drawer has a second 'Show' for the SSH key, and clicking that one leaves the key
+        block empty, which reads exactly like 'no credentials on the page'.
+        """
+        script = """() => {
+            const nodes = Array.from(document.querySelectorAll('button, a, div.btn, [role="button"], input[type="button"]'));
+            let best = null;
+            for (const el of nodes) {
+                const label = (el.innerText || el.value || '').trim();
+                if (!/^show$/i.test(label)) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                let node = el, depth = 0, score = -1;
+                for (let i = 0; i < 5 && node; i++, node = node.parentElement, depth++) {
+                    const text = (node.innerText || '').toLowerCase();
+                    if (/aws\s*cli/.test(text) && !/ssh\s*key/.test(text)) { score = depth; break; }
+                }
+                if (score >= 0 && (best === null || score < best.score)) {
+                    best = { score, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                }
+            }
+            return best ? { x: best.x, y: best.y } : null;
+        }"""
+        for frame in self._candidate_frames():
+            try:
+                coords = frame.evaluate(script)
+            except Exception:
+                continue
+            if not coords:
+                continue
+            offset_x, offset_y = 0.0, 0.0
+            try:
+                fbox = frame.frame_element().bounding_box()
+                if fbox:
+                    offset_x, offset_y = fbox["x"], fbox["y"]
+            except Exception:
+                pass
+            try:
+                frame.page.mouse.click(offset_x + float(coords["x"]), offset_y + float(coords["y"]))
+            except Exception:
+                continue
+            logger.info("Clicked the 'Show' button in the AWS CLI row")
+            frame.page.wait_for_timeout(1200)
+            return True
+        return False
 
     def _click_generic_details(self) -> bool:
         """Last-resort fallback for builds that only expose a plain 'Details' control."""
