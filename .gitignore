@@ -8,3 +8,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Browser profile: Chromium rewrites LOCK/LOG/cache on every launch, which makes
+# every run look like thousands of local edits and blocks git pull.
+browser_session/
+*.textClipping
