@@ -21,7 +21,9 @@ class Narrator:
         rate: int = 185,
         voice: str = "",
         speak_fn: Optional[Callable[[str], None]] = None,
-        max_lag_sec: float = 8.0,
+        # Speaking one sentence blocks the worker for its whole duration, so a short lag
+        # silently dropped the following task intros. Status chatter is still bounded.
+        max_lag_sec: float = 25.0,
     ) -> None:
         self.enabled = enabled
         self.rate = rate

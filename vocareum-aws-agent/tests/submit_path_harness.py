@@ -215,6 +215,7 @@ def main() -> int:
             args = argparse.Namespace(
                 dry_run=False,
                 skip_submit=False,
+                submit_with_failures=True,
                 confirm_submit=False,
                 inspect_dom=False,
                 force_rerun=False,

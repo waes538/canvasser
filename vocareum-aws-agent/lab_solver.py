@@ -476,6 +476,55 @@ class LabSolver:
         print(text, flush=True)
         self.narrator.say(text, reason)
 
+    def _how_to_do(self, task: LabTask) -> str:
+        """One sentence on the action itself, so a step explains how as well as why."""
+        if task.execution_mode == "console_ui":
+            steps = [s.strip() for s in task.ui_fallback_steps if s.strip()]
+            if steps:
+                return "in the AWS console, " + ", then ".join(steps[:2])
+            return "in the AWS console, following the lab's own wording"
+        if task.aws_cli_commands:
+            commands = [" ".join(c.split()) for c in task.aws_cli_commands]
+            return "run " + ", then ".join(commands[:3])
+        if task.boto3_calls:
+            return "call " + ", then ".join(f"{c.service}.{c.method}" for c in task.boto3_calls[:3])
+        return ""
+
+    def _narrate_step(self, task: LabTask, position: int, total: int) -> None:
+        """Announces a step with its reason and its action, printed and spoken."""
+        why = " ".join((task.rationale or task.description or "").split())
+        how = self._how_to_do(task)
+        check = " ".join((task.expected_condition or "").split())
+
+        print(f"[{position}/{total}] {task.title}", flush=True)
+        if why:
+            print(f"    why: {why}", flush=True)
+        if how:
+            print(f"    how: {how}", flush=True)
+
+        spoken = [f"Step {position} of {total}. {task.title}."]
+        if why:
+            spoken.append(f"Why: {why}")
+        if how:
+            spoken.append(f"How: {how}.")
+        if check:
+            spoken.append(f"Success means {check}.")
+        self.narrator.say(" ".join(spoken))
+
+    def _narrate_result(
+        self, task: LabTask, position: int, total: int, status: str, details: str
+    ) -> None:
+        """Says what happened, so a failed step is heard as failed rather than glossed over."""
+        outcome = "passed" if status == "passed" else "did not pass"
+        reason = " ".join((details or "").split())[:200]
+        if status == "passed":
+            self.narrator.say(f"Step {position} of {total} {outcome}", reason or None)
+        else:
+            self.narrator.say(
+                f"Step {position} of {total} {outcome}",
+                (f"{reason}. This task is not done, so the lab will not be submitted." if reason else "This task is not done, so the lab will not be submitted."),
+            )
+
     @retry_on_transient(max_attempts=4, initial_delay=2.0, backoff=2.0)
     def _run_aws_cli(self, command: str, env: dict[str, str]) -> str:
         logger.info("Executing AWS CLI: %s", command)
@@ -645,7 +694,7 @@ class LabSolver:
                 results.append({"id": task.id, "title": task.title, "rationale": task.rationale, "status": "passed", "details": "Resumed from checkpoint."})
                 continue
             logger.info("--- Starting task %s: %s ---", task.id, task.title)
-            self._announce(f"[{position}/{total}] {task.title}", task.rationale or task.description)
+            self._narrate_step(task, position, total)
             status, details = "pending", ""
             try:
                 if task.execution_mode == "console_ui":
@@ -672,5 +721,5 @@ class LabSolver:
             results.append({"id": task.id, "title": task.title, "rationale": task.rationale, "status": status, "details": details})
             logger.info("Task %s finished with status=%s", task.id, status)
             # Spoken only: the terminal already shows the command output for this task.
-            self.narrator.say(f"Task {position} of {total} {'passed' if status == 'passed' else 'did not verify'}")
+            self._narrate_result(task, position, total, status, details)
         return results

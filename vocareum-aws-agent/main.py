@@ -95,6 +95,22 @@ def safe_close_lab_tabs(browser: BrowserManager, logger: logging.Logger) -> None
         logger.warning("Could not close lab tabs: %s", exc)
 
 
+def summarise_task_failures(task_results: list[dict[str, Any]]) -> list[str]:
+    """Lists the tasks that did not pass, in the words a person needs to fix them."""
+    problems: list[str] = []
+    total = len(task_results)
+    for index, task in enumerate(task_results, start=1):
+        status = str(task.get("status") or "unknown")
+        if status == "passed":
+            continue
+        details = " ".join(str(task.get("details") or "").split())[:200]
+        line = f"[{index}/{total}] {task.get('title') or task.get('id') or 'task'} — {status}"
+        if details:
+            line += f": {details}"
+        problems.append(line)
+    return problems
+
+
 def reset_browser_session(config: AgentConfig, logger: logging.Logger) -> None:
     """Deletes the saved browser profile so the next run has to sign in again."""
     target = Path(config.browser_session_dir).expanduser().resolve()
@@ -117,6 +133,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Print planned AWS CLI actions without executing.")
     parser.add_argument("--confirm-submit", action="store_true", help="Ask confirmation before clicking Submit.")
     parser.add_argument("--skip-submit", action="store_true", help="Run tasks without submitting the lab.")
+    parser.add_argument(
+        "--submit-with-failures",
+        action="store_true",
+        help="Submit even when tasks failed verification (the default keeps the lab open instead).",
+    )
     parser.add_argument("--force-rerun", action="store_true", help="Re-run labs even if already graded 1/1.")
     parser.add_argument("--stop-on-error", action="store_true", help="Stop batch if any lab fails.")
     parser.add_argument("--inspect-dom", action="store_true", help="Dump Vocareum iframe DOM and exit.")
@@ -211,11 +232,33 @@ def process_vocareum_page(
         )
         run_record["tasks"] = task_results
 
-        if not all(t["status"] == "passed" for t in task_results):
-            logger.warning("One or more tasks did not pass verification for '%s'; submitting anyway to check rubric.", label)
-
         if args.skip_submit or not has_aws_sandbox:
             run_record["status"] = "completed_without_submit"
+            record_result(config.results_file, run_record, logger)
+            return True
+
+        failures = summarise_task_failures(task_results)
+        if failures and not args.submit_with_failures:
+            # Submitting with unverified tasks spends an attempt on a grade that teaches nothing.
+            # Leaving the sandbox open is what makes a retry worth anything.
+            logger.error(
+                "Not submitting '%s': %d of %d tasks did not pass.", label, len(failures), len(task_results)
+            )
+            print(f"\nNot submitting '{label}' — these tasks did not pass:", flush=True)
+            for line in failures:
+                logger.error("  %s", line)
+                print(f"  {line}", flush=True)
+            print(
+                "The lab is still open. Fix the gap and rerun with --force-rerun, "
+                "or pass --submit-with-failures to submit anyway.",
+                flush=True,
+            )
+            narrator.say(
+                f"Not submitting {label}",
+                f"{len(failures)} of {len(task_results)} tasks did not pass. The lab stays open so it can be retried.",
+            )
+            run_record["failures"] = failures
+            run_record["status"] = "not_submitted_tasks_failed"
             record_result(config.results_file, run_record, logger)
             return True
 

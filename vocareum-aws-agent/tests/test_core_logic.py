@@ -443,7 +443,7 @@ class CoreLogicTests(unittest.TestCase):
             results = solver.execute_plan(plan, creds, checkpoint_file=blocker / "checkpoints.json", lab_key="lab")
             self.assertEqual([r["status"] for r in results], ["passed"])
 
-    def test_process_vocareum_page_submits_even_when_a_task_fails(self) -> None:
+    def test_process_vocareum_page_keeps_the_lab_open_when_a_task_fails(self) -> None:
         plan = {
             "lab_title": "Monitoring Infrastructure",
             "summary": "two UI tasks",
@@ -495,7 +495,12 @@ class CoreLogicTests(unittest.TestCase):
                 return False
 
         args = argparse.Namespace(
-            dry_run=False, skip_submit=False, confirm_submit=False, inspect_dom=False, force_rerun=False
+            dry_run=False,
+            skip_submit=False,
+            confirm_submit=False,
+            inspect_dom=False,
+            force_rerun=False,
+            submit_with_failures=False,
         )
         with temp_agent_config() as (cfg, _workdir):
             logger = setup_logging(cfg.logs_dir)
@@ -516,11 +521,13 @@ class CoreLogicTests(unittest.TestCase):
                 )
 
             self.assertTrue(ok)
-            self.assertEqual(submitted, [True])
+            # A failed task must not spend an attempt on a grade that cannot teach anything.
+            self.assertEqual(submitted, [])
             record = json.loads(cfg.results_file.read_text(encoding="utf-8"))[0]
             self.assertEqual([task["status"] for task in record["tasks"]], ["failed", "passed"])
-            self.assertEqual(record["status"], "submitted")
-            self.assertTrue(record["submission"]["passed"])
+            self.assertEqual(record["status"], "not_submitted_tasks_failed")
+            self.assertEqual(len(record["failures"]), 1)
+            self.assertIn("Fail this one", record["failures"][0])
 
     def test_process_vocareum_page_records_failure_when_page_and_screenshot_break(self) -> None:
         class BrokenVocareum:
@@ -552,7 +559,12 @@ class CoreLogicTests(unittest.TestCase):
                 return True
 
         args = argparse.Namespace(
-            dry_run=False, skip_submit=False, confirm_submit=False, inspect_dom=False, force_rerun=False
+            dry_run=False,
+            skip_submit=False,
+            confirm_submit=False,
+            inspect_dom=False,
+            force_rerun=False,
+            submit_with_failures=False,
         )
         with temp_agent_config() as (cfg, _workdir):
             logger = setup_logging(cfg.logs_dir)
@@ -1085,6 +1097,64 @@ class CoreLogicTests(unittest.TestCase):
             )
             titles = browser_manager_module.graded_lab_titles(results)
         self.assertEqual(titles, ["174-Lab A"])
+
+    def test_submit_with_failures_is_opt_in(self) -> None:
+        with mock.patch.object(sys, "argv", ["main.py"]):
+            args = agent_main.parse_args()
+        self.assertFalse(args.submit_with_failures)
+
+    def test_failed_tasks_block_submission(self) -> None:
+        results = [
+            {"id": "1", "title": "Create bucket", "status": "passed", "details": ""},
+            {"id": "2", "title": "Enable versioning", "status": "failed", "details": "verify=versioning disabled"},
+        ]
+        problems = agent_main.summarise_task_failures(results)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("Enable versioning", problems[0])
+        self.assertIn("versioning disabled", problems[0])
+        self.assertEqual(agent_main.summarise_task_failures([{"status": "passed"}]), [])
+
+    def test_skipped_tasks_also_block_submission(self) -> None:
+        problems = agent_main.summarise_task_failures([{"id": "1", "title": "Static site", "status": "skipped"}])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("skipped", problems[0])
+
+    def test_step_narration_explains_why_and_how(self) -> None:
+        said: list[str] = []
+        narrator = mock.Mock()
+        narrator.say.side_effect = lambda action, reason=None: said.append(Narrator.format_message(action, reason))
+        with temp_agent_config() as (cfg, _workdir):
+            solver = lab_solver_module.LabSolver(cfg, llm_client=mock.Mock(), narrator=narrator)
+            task = lab_solver_module.LabTask(
+                id="t1",
+                title="Create the bucket",
+                description="",
+                rationale="the site needs somewhere to store objects",
+                aws_cli_commands=["aws s3 mb s3://demo"],
+                expected_condition="the bucket exists",
+            )
+            solver._narrate_step(task, 2, 3)
+        speech = " ".join(said)
+        self.assertIn("Step 2 of 3", speech)
+        self.assertIn("the site needs somewhere to store objects", speech)
+        self.assertIn("aws s3 mb s3://demo", speech)
+        self.assertIn("the bucket exists", speech)
+
+    def test_failed_step_is_narrated_as_not_submitted(self) -> None:
+        said: list[str] = []
+        narrator = mock.Mock()
+        narrator.say.side_effect = lambda action, reason=None: said.append(Narrator.format_message(action, reason))
+        with temp_agent_config() as (cfg, _workdir):
+            solver = lab_solver_module.LabSolver(cfg, llm_client=mock.Mock(), narrator=narrator)
+            task = lab_solver_module.LabTask(id="t1", title="Enable versioning", description="")
+            solver._narrate_result(task, 2, 3, "failed", "verify=versioning disabled")
+        speech = " ".join(said)
+        self.assertIn("did not pass", speech)
+        self.assertIn("will not be submitted", speech)
+
+    def test_narration_is_not_dropped_while_a_sentence_plays(self) -> None:
+        # One spoken sentence blocks the worker for seconds; an 8s lag dropped the next steps.
+        self.assertGreaterEqual(Narrator(enabled=False).max_lag_sec, 20)
 
     def test_reset_session_deletes_the_saved_profile(self) -> None:
         with temp_agent_config() as (cfg, _workdir):

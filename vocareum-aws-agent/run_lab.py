@@ -48,6 +48,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Only plan, do not execute")
     parser.add_argument("--skip-submit", action="store_true", help="Do not submit the lab after execution")
     parser.add_argument(
+        "--submit-with-failures",
+        action="store_true",
+        help="Submit even when tasks failed verification (default: keep the lab open instead)",
+    )
+    parser.add_argument(
         "--confirm-submit",
         action="store_true",
         help="Prompt for confirmation before submitting",
@@ -99,6 +104,8 @@ def main() -> int:
         sys.argv.append("--dry-run")
     if args.skip_submit:
         sys.argv.append("--skip-submit")
+    if args.submit_with_failures:
+        sys.argv.append("--submit-with-failures")
     if args.confirm_submit:
         sys.argv.append("--confirm-submit")
     if args.headless:
